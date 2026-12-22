@@ -44,6 +44,15 @@ class AnchorItem:
 
 
 @dataclass
+class ParagraphAnalysisItem:
+    para_idx: int  # 顶层段落索引（与 paragraph_overrides 键一致）
+    role: str  # "skip" | "h1" | "h2" | "h3" | "body" | "caption" | "figure" | "equation"
+    reason: str  # 识别依据说明
+    text: str  # 段落文本预览
+    editable: bool = True  # 图片/独立公式/题注默认不可改分类
+
+
+@dataclass
 class DocxProcessStats:
     front_blocks_skipped: int = 0
     headings_formatted: int = 0
@@ -108,36 +117,188 @@ def _is_toc_paragraph(para: Paragraph) -> bool:
     return False
 
 
-def _find_body_start_index(blocks: list, doc: Document, config: FormatConfig) -> int:
+def _get_effective_run_size_pt(run_el, para: Paragraph, default_pt: float = 11.0) -> float:
+    rPr = run_el.find(qn("w:rPr"))
+    if rPr is not None:
+        sz = rPr.find(qn("w:sz"))
+        if sz is not None and sz.get(qn("w:val")):
+            try:
+                return int(sz.get(qn("w:val"))) / 2.0
+            except ValueError:
+                pass
+    try:
+        if para.style and para.style.font and para.style.font.size:
+            return float(para.style.font.size.pt)
+    except Exception:
+        pass
+    return default_pt
+
+
+def _is_run_bold(run_el, para: Paragraph) -> bool:
+    rPr = run_el.find(qn("w:rPr"))
+    if rPr is not None:
+        b = rPr.find(qn("w:b"))
+        if b is not None:
+            val = b.get(qn("w:val"))
+            return val not in ("0", "false", "False")
+    try:
+        if para.style and para.style.font and para.style.font.bold is not None:
+            return bool(para.style.font.bold)
+    except Exception:
+        pass
+    return False
+
+
+def _paragraph_visual_metrics(para: Paragraph, default_pt: float = 11.0) -> Tuple[float, bool]:
+    """返回段落的(主导字号pt, 是否整行加粗)。"""
+    size_weights: Dict[float, int] = {}
+    has_text = False
+    all_bold = True
+    for r_el in para._p.findall(qn("w:r")):
+        t_str = "".join(t.text or "" for t in r_el.findall(qn("w:t"))).strip()
+        if not t_str:
+            continue
+        has_text = True
+        pt = _get_effective_run_size_pt(r_el, para, default_pt)
+        size_weights[pt] = size_weights.get(pt, 0) + len(t_str)
+        if not _is_run_bold(r_el, para):
+            all_bold = False
+    if not has_text:
+        return default_pt, False
+    dom_pt = max(size_weights.items(), key=lambda kv: kv[1])[0]
+    return dom_pt, all_bold
+
+
+def _estimate_body_baseline(blocks: list, doc: Document) -> Tuple[float, bool]:
+    """统计全文出现字符数最多的字号作为正文基准字号，同时判断正文是否普遍加粗。"""
+    size_chars: Dict[float, int] = {}
+    bold_chars = 0
+    total_chars = 0
+    for el in blocks:
+        if el.tag != qn("w:p"):
+            continue
+        para = Paragraph(el, doc._body)
+        if _get_heading_level_from_style(para) is not None or _is_toc_paragraph(para):
+            continue
+        for r_el in el.findall(qn("w:r")):
+            t_str = "".join(t.text or "" for t in r_el.findall(qn("w:t"))).strip()
+            if not t_str:
+                continue
+            pt = _get_effective_run_size_pt(r_el, para, 11.0)
+            size_chars[pt] = size_chars.get(pt, 0) + len(t_str)
+            total_chars += len(t_str)
+            if _is_run_bold(r_el, para):
+                bold_chars += len(t_str)
+    if not size_chars:
+        return 11.0, False
+    body_pt = max(size_chars.items(), key=lambda kv: kv[1])[0]
+    body_mostly_bold = total_chars > 0 and (bold_chars / total_chars) > 0.5
+    return body_pt, body_mostly_bold
+
+
+def _is_visual_heading_candidate(para: Paragraph) -> bool:
+    t = para.text.strip()
+    if not t or len(t) > 40:
+        return False
+    if t[-1] in "。！？；，,.;!?：:":
+        return False
+    if RE_FIG_CAPTION.match(t) or RE_TBL_CAPTION.match(t) or _is_toc_paragraph(para):
+        return False
+    if re.search(r"(?:\.{3,}|…{2,}|·{3,}|\t)\s*\d+\s*$", t):
+        return False
+    if _has_image(para._p) or _has_omml(para._p) or _has_mathtype_ole(para._p):
+        return False
+    if RE_DISPLAY_LATEX.match(t):
+        return False
+    return True
+
+
+def _build_visual_heading_map(blocks: list, doc: Document, config: FormatConfig) -> Dict[object, Tuple[int, str]]:
+    """
+    基于全文基准字号与整行加粗特征，为无样式无编号的短行分配候选标题层级。
+    返回: {p_el: (level, reason)}
+    """
+    if not config.detect_headings_by_visual:
+        return {}
+
+    body_pt, body_mostly_bold = _estimate_body_baseline(blocks, doc)
+    candidates: List[Tuple[object, float, bool]] = []
+    larger_sizes = set()
+
+    for el in blocks:
+        if el.tag != qn("w:p"):
+            continue
+        para = Paragraph(el, doc._body)
+        if _get_heading_level_from_style(para) is not None:
+            continue
+        if config.detect_headings_by_regex and _detect_heading_level_by_text(para.text.strip()) is not None:
+            continue
+        if not _is_visual_heading_candidate(para):
+            continue
+        p_pt, is_bold = _paragraph_visual_metrics(para, body_pt)
+        if p_pt >= body_pt + 1.5:
+            larger_sizes.add(p_pt)
+            candidates.append((el, p_pt, is_bold))
+        elif is_bold and not body_mostly_bold:
+            candidates.append((el, p_pt, True))
+
+    sorted_larger = sorted(larger_sizes, reverse=True)
+    result: Dict[object, Tuple[int, str]] = {}
+    for el, p_pt, is_bold in candidates:
+        if p_pt >= body_pt + 1.5:
+            rank = sorted_larger.index(p_pt)
+            level = min(3, rank + 1)
+            result[el] = (level, f"视觉-大字号({p_pt:g}pt)")
+        elif is_bold:
+            # 若文档已有2个以上大字号级别则归为三级，否则归为二级
+            level = 3 if len(sorted_larger) >= 2 else 2
+            result[el] = (level, "视觉-整行加粗")
+    return result
+
+
+def _find_body_start_index(
+    blocks: list, doc: Document, config: FormatConfig, visual_map: Optional[Dict[object, Tuple[int, str]]] = None
+) -> int:
     """
     确定正文起始块索引（自动跳过封面与目录）：
-    - 找到最后一个目录段落之后的索引；
-    - 找到第一个非目录的正文一级标题索引；
-    - 取两者较大值作为正文起点（若文档既无目录也无一级标题，则从 0 开始）。
+    - 先找到最后一个目录段落之后的索引 after_last_toc；
+    - 再从 after_last_toc 之后寻找第一个非目录的正文一级标题（优先样式/编号，其次视觉大字号）；
+    - 若存在目录，目录之前的大字号文本视作封面标题，不会误当正文起点。
     """
     if not config.skip_cover_and_toc:
         return 0
 
     after_last_toc = 0
-    first_h1_idx: Optional[int] = None
-
     for idx, el in enumerate(blocks):
+        if el.tag == qn("w:p") and _is_toc_paragraph(Paragraph(el, doc._body)):
+            after_last_toc = idx + 1
+
+    first_explicit_h1: Optional[int] = None
+    first_visual_h1: Optional[int] = None
+
+    for idx in range(after_last_toc, len(blocks)):
+        el = blocks[idx]
         if el.tag != qn("w:p"):
             continue
         para = Paragraph(el, doc._body)
         if _is_toc_paragraph(para):
-            after_last_toc = idx + 1
             continue
 
-        if first_h1_idx is None:
+        if first_explicit_h1 is None:
             h_level = _get_heading_level_from_style(para)
             if h_level is None and config.detect_headings_by_regex:
                 h_level = _detect_heading_level_by_text(para.text.strip())
             if h_level == 1:
-                first_h1_idx = idx
+                first_explicit_h1 = idx
+                break
 
-    if first_h1_idx is not None:
-        return max(after_last_toc, first_h1_idx)
+        if first_visual_h1 is None and visual_map and el in visual_map and visual_map[el][0] == 1:
+            first_visual_h1 = idx
+
+    if first_explicit_h1 is not None:
+        return first_explicit_h1
+    if first_visual_h1 is not None:
+        return first_visual_h1
     return after_last_toc
 
 
@@ -784,10 +945,83 @@ def _insert_paragraph_after(ref_el, doc: Document) -> Paragraph:
     return Paragraph(new_p, doc._body)
 
 
-def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> DocxProcessStats:
+def analyze_docx_structure(
+    input_path: Path,
+    config: FormatConfig,
+    paragraph_overrides: Optional[Dict[int, str]] = None,
+) -> List[ParagraphAnalysisItem]:
+    """扫描文档所有顶层段落，返回识别分类与依据，供预览微调弹窗展示。"""
+    doc = Document(str(input_path))
+    body_el = doc.element.body
+    initial_blocks = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
+    visual_map = _build_visual_heading_map(initial_blocks, doc, config)
+    body_start_idx = _find_body_start_index(initial_blocks, doc, config, visual_map)
+    protected_els = set(initial_blocks[:body_start_idx])
+    overrides = paragraph_overrides or {}
+
+    items: List[ParagraphAnalysisItem] = []
+    para_idx = 0
+    for el in initial_blocks:
+        if el.tag != qn("w:p"):
+            continue
+        para = Paragraph(el, doc._body)
+        text = para.text.strip()
+        preview = text[:80] + ("…" if len(text) > 80 else "")
+
+        if para_idx in overrides:
+            ov = overrides[para_idx]
+            items.append(ParagraphAnalysisItem(para_idx, ov, "手动指定", preview or "(空行/对象)", editable=True))
+            para_idx += 1
+            continue
+
+        if el in protected_els or (config.skip_cover_and_toc and _is_toc_paragraph(para)):
+            reason = "目录保护" if _is_toc_paragraph(para) else "封面/前置页保护"
+            items.append(ParagraphAnalysisItem(para_idx, "skip", reason, preview or "(空行/图片)", editable=True))
+            para_idx += 1
+            continue
+
+        if _has_image(el) and not text:
+            items.append(ParagraphAnalysisItem(para_idx, "figure", "图片段落", "[图片]", editable=False))
+            para_idx += 1
+            continue
+
+        is_disp_eq, _, _ = _is_display_equation_paragraph(el)
+        if is_disp_eq:
+            items.append(ParagraphAnalysisItem(para_idx, "equation", "独立公式", preview or "[公式]", editable=False))
+            para_idx += 1
+            continue
+
+        if text and len(text) <= 120 and (RE_FIG_CAPTION.match(text) or RE_TBL_CAPTION.match(text)):
+            items.append(ParagraphAnalysisItem(para_idx, "caption", "图表题注", preview, editable=False))
+            para_idx += 1
+            continue
+
+        h_level = _get_heading_level_from_style(para)
+        if h_level is not None:
+            items.append(ParagraphAnalysisItem(para_idx, f"h{h_level}", "已有标题样式", preview, editable=True))
+        elif config.detect_headings_by_regex and text and _detect_heading_level_by_text(text) is not None:
+            lv = _detect_heading_level_by_text(text)
+            items.append(ParagraphAnalysisItem(para_idx, f"h{lv}", "编号规则", preview, editable=True))
+        elif el in visual_map:
+            lv, v_reason = visual_map[el]
+            items.append(ParagraphAnalysisItem(para_idx, f"h{lv}", v_reason, preview, editable=True))
+        else:
+            items.append(ParagraphAnalysisItem(para_idx, "body", "正文", preview or "(空行)", editable=True))
+        para_idx += 1
+
+    return items
+
+
+def process_docx(
+    input_path: Path,
+    output_path: Path,
+    config: FormatConfig,
+    paragraph_overrides: Optional[Dict[int, str]] = None,
+) -> DocxProcessStats:
     """执行 Phase 1 文档排版、图表处理、自动编号与交叉引用。"""
     doc = Document(str(input_path))
     stats = DocxProcessStats()
+    overrides = paragraph_overrides or {}
 
     printable_width_twips = _get_printable_width_twips(doc)
 
@@ -799,16 +1033,30 @@ def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> D
         except ValueError:
             pass
 
-    # 第一遍：收集块级元素，识别封面/目录保护边界
+    # 第一遍：收集块级元素，识别封面/目录保护边界、视觉候选标题及手动覆写
     body_el = doc.element.body
     initial_blocks = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
-    body_start_idx = _find_body_start_index(initial_blocks, doc, config)
+    initial_paragraphs = [el for el in initial_blocks if el.tag == qn("w:p")]
+    visual_map = _build_visual_heading_map(initial_blocks, doc, config)
+    body_start_idx = _find_body_start_index(initial_blocks, doc, config, visual_map)
     protected_els = set(initial_blocks[:body_start_idx])
     # 同时保护正文中可能出现的任何 TOC 段落
     if config.skip_cover_and_toc:
         for el in initial_blocks[body_start_idx:]:
             if el.tag == qn("w:p") and _is_toc_paragraph(Paragraph(el, doc._body)):
                 protected_els.add(el)
+
+    # 应用用户手动覆写（手动指定优先级高于自动封面保护与自动识别）
+    el_override_role: Dict[object, str] = {}
+    for p_idx, role in overrides.items():
+        if 0 <= p_idx < len(initial_paragraphs):
+            p_el = initial_paragraphs[p_idx]
+            el_override_role[p_el] = role
+            if role == "skip":
+                protected_els.add(p_el)
+            elif role in ("h1", "h2", "h3", "body"):
+                protected_els.discard(p_el)
+
     stats.front_blocks_skipped = len(protected_els)
 
     # 如开启“为无题注图表补占位题注”，先安全补齐占位题注段落（跳过受保护的封面与目录）
@@ -971,11 +1219,25 @@ def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> D
                 _apply_paragraph_style(para, config.caption, format_runs=True)
             continue
 
-        # 4) 标题识别与格式化
-        h_level = _get_heading_level_from_style(para)
-        if h_level is None and config.detect_headings_by_regex and text:
-            detected = _detect_heading_level_by_text(text)
-            if detected is not None:
+        # 4) 标题识别与格式化（优先级：手动覆写 > 已有标题样式 > 编号规则 > 视觉特征）
+        ov_role = el_override_role.get(el)
+        if ov_role == "body":
+            h_level = None
+        elif ov_role in ("h1", "h2", "h3"):
+            h_level = int(ov_role[1])
+            if _get_heading_level_from_style(para) != h_level:
+                _set_heading_style(doc, para, h_level)
+                stats.headings_promoted += 1
+        else:
+            h_level = _get_heading_level_from_style(para)
+            if h_level is None and config.detect_headings_by_regex and text:
+                detected = _detect_heading_level_by_text(text)
+                if detected is not None:
+                    _set_heading_style(doc, para, detected)
+                    h_level = detected
+                    stats.headings_promoted += 1
+            if h_level is None and el in visual_map:
+                detected = visual_map[el][0]
                 _set_heading_style(doc, para, detected)
                 h_level = detected
                 stats.headings_promoted += 1

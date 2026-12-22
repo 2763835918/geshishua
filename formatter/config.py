@@ -73,6 +73,7 @@ class FormatConfig:
 
     # --- 标题识别 ---
     detect_headings_by_regex: bool = True  # 按编号规则（1. / 1.1 / 第一章）提升为标题样式
+    detect_headings_by_visual: bool = True  # 按视觉特征（大字号/整行加粗短行）识别无编号标题
 
     # --- 各级标题与正文 ---
     apply_typography: bool = True

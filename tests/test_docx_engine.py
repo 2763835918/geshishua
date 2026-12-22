@@ -14,7 +14,7 @@ from docx.shared import Cm, Pt
 from PIL import Image
 
 from formatter.config import FormatConfig, TextStyleConfig
-from formatter.docx_engine import _detect_heading_level_by_text, process_docx
+from formatter.docx_engine import _detect_heading_level_by_text, analyze_docx_structure, process_docx
 
 
 def _png_bytes() -> io.BytesIO:
@@ -450,5 +450,89 @@ def test_running_twice_is_idempotent_no_nested_ref_fields(tmp_path: Path):
     assert instrs2.count(r"REF _RefFig_1 \h") == 1
     assert instrs2.count(r"REF _RefTbl_1 \h") == 1
     assert instrs2.count(r"REF _RefEq_1 \h") == 1
+
+
+def test_visual_heading_detection_unnumbered_doc(tmp_path: Path):
+    # Arrange: 没有任何 Word 标题样式也没有任何编号的文档，靠大字号和整行加粗区分
+    src = tmp_path / "unnumbered.docx"
+    dst = tmp_path / "unnumbered_out.docx"
+    doc = Document()
+
+    p_h1 = doc.add_paragraph()
+    r1 = p_h1.add_run("研究背景与意义")
+    r1.font.size = Pt(18)
+
+    p_h2 = doc.add_paragraph()
+    r2 = p_h2.add_run("关键技术路线")
+    r2.font.size = Pt(12)
+    r2.bold = True
+
+    p_b1 = doc.add_paragraph()
+    rb1 = p_b1.add_run("这是一段很长的正文内容，用于确立全文的基准字号为小四号十二磅。" * 3)
+    rb1.font.size = Pt(12)
+
+    # 句末带句号的加粗短句不应被误判为标题
+    p_b2 = doc.add_paragraph()
+    rb2 = p_b2.add_run("这是一个加粗的普通结论句。")
+    rb2.font.size = Pt(12)
+    rb2.bold = True
+
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        detect_headings_by_visual=True,
+        skip_cover_and_toc=False,
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    analysis = analyze_docx_structure(src, cfg)
+    stats = process_docx(src, dst, cfg)
+
+    # Assert
+    assert [it.role for it in analysis] == ["h1", "h2", "body", "body"]
+    assert "视觉-大字号" in analysis[0].reason
+    assert analysis[1].reason == "视觉-整行加粗"
+    assert stats.headings_promoted == 2
+
+    out = Document(str(dst))
+    assert out.paragraphs[0].style.name.lower() in ("heading 1", "标题 1")
+    assert out.paragraphs[1].style.name.lower() in ("heading 2", "标题 2")
+    assert out.paragraphs[3].style.name.lower() not in ("heading 1", "heading 2", "heading 3")
+
+
+def test_paragraph_overrides_promote_demote_and_override_cover(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "ov.docx"
+    dst = tmp_path / "ov_out.docx"
+    doc = Document()
+    doc.add_paragraph("前置摘要")  # 0: 默认会被封面保护跳过，手动改为 body
+    doc.add_paragraph("1. 第一章")  # 1: 自动 H1，手动降级为 body
+    doc.add_paragraph("未编号的重要章节")  # 2: 普通正文，手动提升为 h1
+    doc.add_paragraph("保持原样的特殊段落")  # 3: 手动设为 skip
+    doc.paragraphs[3].alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        skip_cover_and_toc=True,
+        detect_headings_by_visual=False,
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+    overrides = {0: "body", 1: "body", 2: "h1", 3: "skip"}
+
+    # Act
+    stats = process_docx(src, dst, cfg, paragraph_overrides=overrides)
+
+    # Assert
+    out = Document(str(dst))
+    assert stats.headings_promoted == 1
+    assert out.paragraphs[0].style.name.lower() not in ("heading 1", "heading 2")
+    assert out.paragraphs[1].style.name.lower() not in ("heading 1", "heading 2")
+    assert out.paragraphs[2].style.name.lower() in ("heading 1", "标题 1")
+    # 第 3 段被手动 skip，原右对齐完好保留
+    assert out.paragraphs[3].alignment == WD_ALIGN_PARAGRAPH.RIGHT
+
 
 

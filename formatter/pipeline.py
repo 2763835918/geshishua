@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from .config import FormatConfig
 from .docx_engine import DocxProcessStats, process_docx
@@ -41,6 +41,7 @@ def format_single_file(
     config: FormatConfig,
     output_dir: Optional[Path] = None,
     log: Optional[LogCallback] = None,
+    paragraph_overrides: Optional[Dict[int, str]] = None,
 ) -> FileProcessResult:
     """对单个 .docx 文件执行完整格式化流程。"""
     def _emit(level: str, msg: str) -> None:
@@ -58,7 +59,7 @@ def format_single_file(
 
     try:
         _emit("info", f"[1/2] 正在执行样式、图表与自动编号排版：{input_path.name}")
-        dstats = process_docx(input_path, output_path, config)
+        dstats = process_docx(input_path, output_path, config, paragraph_overrides=paragraph_overrides)
         result.docx_stats = dstats
         result.warnings.extend(dstats.warnings)
 

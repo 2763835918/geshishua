@@ -8,10 +8,12 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from docx import Document
+from docx.shared import Pt
 from PyQt5.QtWidgets import QApplication
 
 from formatter.config import FormatConfig, TextStyleConfig
-from formatter.gui import MainWindow
+from formatter.gui import MainWindow, PreviewDialog
 
 
 @pytest.fixture(scope="module")
@@ -140,3 +142,42 @@ def test_gui_file_list_add_dedup_remove_and_clear(qt_app, tmp_path: Path):
     win.file_list.clear()
     assert win.file_list.count() == 0
     win.close()
+
+
+def test_gui_preview_dialog_filter_override_and_set_body_start(qt_app, tmp_path: Path):
+    # Arrange
+    src = tmp_path / "preview_sample.docx"
+    doc = Document()
+    doc.add_paragraph("论文封面")
+    p_h1 = doc.add_paragraph()
+    r1 = p_h1.add_run("核心方法")
+    r1.font.size = Pt(18)
+    p_b = doc.add_paragraph()
+    rb = p_b.add_run("这是正文内容，用于确立基准字号。" * 4)
+    rb.font.size = Pt(12)
+    doc.save(str(src))
+
+    cfg = FormatConfig(detect_headings_by_visual=True, skip_cover_and_toc=True)
+    dlg = PreviewDialog(src, cfg)
+
+    # Act & Assert: 默认筛选只显示疑似标题与封面/目录（共 2 行：封面 + 核心方法）
+    assert dlg.table.rowCount() == 2
+
+    # 切换到显示全部段落 -> 3 行
+    dlg.filter_cb.setCurrentIndex(1)
+    assert dlg.table.rowCount() == 3
+
+    # 手动将第 2 段（正文）改为 h2
+    dlg._on_role_changed(2, "h2", 2)
+    assert dlg.overrides[2] == "h2"
+
+    # 选中第 1 行（核心方法）设为正文起点 -> 第 0 段被标为 skip
+    dlg.table.selectRow(1)
+    dlg._set_selected_as_body_start()
+    assert dlg.overrides[0] == "skip"
+
+    # 重置手动修改
+    dlg._reset_overrides()
+    assert dlg.overrides == {}
+    dlg.close()
+

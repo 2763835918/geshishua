@@ -10,10 +10,12 @@ from typing import Dict, List, Optional
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QTextCursor
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -21,6 +23,7 @@ from PyQt5.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -33,6 +36,8 @@ from PyQt5.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -47,6 +52,7 @@ from .config import (
     TextStyleConfig,
     get_builtin_presets,
 )
+from .docx_engine import ParagraphAnalysisItem, analyze_docx_structure
 from .pipeline import FileProcessResult, format_single_file
 
 
@@ -325,6 +331,196 @@ class StyleEditorWidget(QWidget):
         )
 
 
+class PreviewDialog(QDialog):
+    """刷前识别预览与手动微调弹窗：支持修改各段标题层级、调整封面跳过起点与关键词筛选。"""
+
+    ROLE_OPTIONS = [
+        ("封面/目录（跳过）", "skip"),
+        ("一级标题", "h1"),
+        ("二级标题", "h2"),
+        ("三级标题", "h3"),
+        ("正文", "body"),
+    ]
+    READONLY_LABELS = {
+        "figure": "图片段落",
+        "equation": "独立公式",
+        "caption": "图表题注",
+    }
+
+    def __init__(
+        self,
+        docx_path: Path,
+        config: FormatConfig,
+        existing_overrides: Optional[Dict[int, str]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(f"识别预览与微调 — {docx_path.name}")
+        self.resize(960, 620)
+        self.docx_path = docx_path
+        self.config = config
+        self.overrides: Dict[int, str] = dict(existing_overrides or {})
+        self.run_immediately: bool = False
+        self.items: List[ParagraphAnalysisItem] = analyze_docx_structure(
+            docx_path, config, paragraph_overrides=self.overrides
+        )
+        self._build_ui()
+        self._populate_table()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+
+        # 顶部筛选与快捷操作栏
+        top = QHBoxLayout()
+        top.addWidget(QLabel("显示范围："))
+        self.filter_cb = QComboBox()
+        self.filter_cb.addItem("仅看疑似标题与封面/目录", "interesting")
+        self.filter_cb.addItem("显示全部段落", "all")
+        self.filter_cb.currentIndexChanged.connect(self._populate_table)
+        top.addWidget(self.filter_cb)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜索段落文本…")
+        self.search_edit.textChanged.connect(self._populate_table)
+        top.addWidget(self.search_edit, stretch=1)
+
+        btn_set_start = QPushButton("将选中行设为正文起点（之前全部跳过）")
+        btn_set_start.clicked.connect(self._set_selected_as_body_start)
+        top.addWidget(btn_set_start)
+
+        btn_reset = QPushButton("重置手动修改")
+        btn_reset.clicked.connect(self._reset_overrides)
+        top.addWidget(btn_reset)
+        lay.addLayout(top)
+
+        # 中间四列表格
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["段号", "识别依据", "当前分类（可手动修改）", "段落文本预览"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.Stretch)
+        lay.addWidget(self.table, stretch=1)
+
+        # 底部状态与按钮
+        bottom = QHBoxLayout()
+        self.status_lbl = QLabel()
+        bottom.addWidget(self.status_lbl)
+        bottom.addStretch()
+
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("仅保存本次标记")
+        btn_save.clicked.connect(self._on_save_only)
+        btn_run = QPushButton("保存并立即刷格式")
+        btn_run.setObjectName("PrimaryBtn")
+        btn_run.clicked.connect(self._on_save_and_run)
+        bottom.addWidget(btn_cancel)
+        bottom.addWidget(btn_save)
+        bottom.addWidget(btn_run)
+        lay.addLayout(bottom)
+
+    def _filtered_items(self) -> List[ParagraphAnalysisItem]:
+        mode = self.filter_cb.currentData()
+        kw = self.search_edit.text().strip().lower()
+        res = []
+        for it in self.items:
+            if mode == "interesting" and it.role == "body" and it.para_idx not in self.overrides:
+                continue
+            if kw and kw not in it.text.lower() and kw not in it.reason.lower():
+                continue
+            res.append(it)
+        return res
+
+    def _populate_table(self) -> None:
+        visible = self._filtered_items()
+        self.table.setRowCount(len(visible))
+        for row, it in enumerate(visible):
+            idx_item = QTableWidgetItem(str(it.para_idx + 1))
+            idx_item.setData(Qt.UserRole, it.para_idx)
+            idx_item.setFlags(idx_item.flags() & ~Qt.ItemIsEditable)
+            idx_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 0, idx_item)
+
+            reason_item = QTableWidgetItem(it.reason)
+            reason_item.setFlags(reason_item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(row, 1, reason_item)
+
+            if it.editable:
+                cb = QComboBox()
+                for label, val in self.ROLE_OPTIONS:
+                    cb.addItem(label, val)
+                c_idx = cb.findData(it.role)
+                if c_idx >= 0:
+                    cb.setCurrentIndex(c_idx)
+                cb.currentIndexChanged.connect(
+                    lambda _i, p_idx=it.para_idx, combo=cb, r=row: self._on_role_changed(p_idx, combo.currentData(), r)
+                )
+                self.table.setCellWidget(row, 2, cb)
+            else:
+                ro = QTableWidgetItem(self.READONLY_LABELS.get(it.role, it.role))
+                ro.setFlags(ro.flags() & ~Qt.ItemIsEditable)
+                self.table.setItem(row, 2, ro)
+
+            txt_item = QTableWidgetItem(it.text)
+            txt_item.setFlags(txt_item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(row, 3, txt_item)
+
+        self.status_lbl.setText(
+            f"全文共 {len(self.items)} 段，当前显示 {len(visible)} 段，已手动微调 {len(self.overrides)} 处"
+        )
+
+    def _on_role_changed(self, para_idx: int, new_role: str, table_row: int) -> None:
+        self.overrides[para_idx] = new_role
+        for it in self.items:
+            if it.para_idx == para_idx:
+                it.role = new_role
+                it.reason = "手动指定"
+                break
+        if table_row < self.table.rowCount():
+            item = self.table.item(table_row, 1)
+            if item is not None:
+                item.setText("手动指定")
+        self.status_lbl.setText(
+            f"全文共 {len(self.items)} 段，当前显示 {self.table.rowCount()} 段，已手动微调 {len(self.overrides)} 处"
+        )
+
+    def _set_selected_as_body_start(self) -> None:
+        row = self.table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "提示", "请先在表格中点击选中正文起始行。")
+            return
+        start_p_idx = int(self.table.item(row, 0).data(Qt.UserRole))
+        for it in self.items:
+            if not it.editable:
+                continue
+            if it.para_idx < start_p_idx:
+                self.overrides[it.para_idx] = "skip"
+            elif it.para_idx == start_p_idx and it.role == "skip":
+                self.overrides[it.para_idx] = "h1"
+            elif it.para_idx > start_p_idx and self.overrides.get(it.para_idx) == "skip":
+                del self.overrides[it.para_idx]
+        self.items = analyze_docx_structure(self.docx_path, self.config, paragraph_overrides=self.overrides)
+        self._populate_table()
+
+    def _reset_overrides(self) -> None:
+        self.overrides.clear()
+        self.items = analyze_docx_structure(self.docx_path, self.config, paragraph_overrides=None)
+        self._populate_table()
+
+    def _on_save_only(self) -> None:
+        self.run_immediately = False
+        self.accept()
+
+    def _on_save_and_run(self) -> None:
+        self.run_immediately = True
+        self.accept()
+
+
 class FormatWorker(QThread):
     """后台线程执行批量文档格式化，避免界面卡顿。"""
 
@@ -332,22 +528,31 @@ class FormatWorker(QThread):
     progress_signal = pyqtSignal(int, int)
     finished_signal = pyqtSignal(list)
 
-    def __init__(self, files: List[Path], config: FormatConfig, output_dir: Optional[Path]):
+    def __init__(
+        self,
+        files: List[Path],
+        config: FormatConfig,
+        output_dir: Optional[Path],
+        file_overrides: Optional[Dict[str, Dict[int, str]]] = None,
+    ):
         super().__init__()
         self.files = files
         self.config = config
         self.output_dir = output_dir
+        self.file_overrides = file_overrides or {}
 
     def run(self) -> None:
         results: List[FileProcessResult] = []
         total = len(self.files)
         for idx, path in enumerate(self.files, start=1):
             self.log_signal.emit("info", f"================ ({idx}/{total}) {path.name} ================")
+            ov = self.file_overrides.get(str(path.resolve()))
             res = format_single_file(
                 path,
                 self.config,
                 output_dir=self.output_dir,
                 log=lambda lvl, msg: self.log_signal.emit(lvl, msg),
+                paragraph_overrides=ov,
             )
             results.append(res)
             self.progress_signal.emit(idx, total)
@@ -363,6 +568,7 @@ class MainWindow(QMainWindow):
         self.presets_dir.mkdir(parents=True, exist_ok=True)
         self.worker: Optional[FormatWorker] = None
         self.last_output_dir: Optional[Path] = None
+        self.file_overrides: Dict[str, Dict[int, str]] = {}
 
         self._build_ui()
         self._load_preset_list()
@@ -451,6 +657,10 @@ class MainWindow(QMainWindow):
 
         # --- 底部执行栏与日志区 ---
         action_row = QHBoxLayout()
+        self.preview_btn = QPushButton("识别预览与微调")
+        self.preview_btn.clicked.connect(self._open_preview_dialog)
+        action_row.addWidget(self.preview_btn)
+
         self.run_btn = QPushButton("开始一键刷格式")
         self.run_btn.setObjectName("PrimaryBtn")
         self.run_btn.clicked.connect(self._start_processing)
@@ -485,6 +695,9 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.detect_heading_chk)
         top_row.addStretch()
         lay.addLayout(top_row)
+
+        self.detect_visual_chk = QCheckBox("视觉特征识别无编号标题（自动识别大字号 / 整行加粗短行）")
+        lay.addWidget(self.detect_visual_chk)
 
         self.skip_cover_toc_chk = QCheckBox(
             "保护封面与目录：自动跳过目录及首个正文一级标题前的封面内容（不修改其字体、表格与图片格式）"
@@ -668,6 +881,7 @@ class MainWindow(QMainWindow):
         self.skip_cover_toc_chk.setChecked(cfg.skip_cover_and_toc)
         self.apply_typo_chk.setChecked(cfg.apply_typography)
         self.detect_heading_chk.setChecked(cfg.detect_headings_by_regex)
+        self.detect_visual_chk.setChecked(cfg.detect_headings_by_visual)
         self.h1_editor.load_style(cfg.heading1)
         self.h2_editor.load_style(cfg.heading2)
         self.h3_editor.load_style(cfg.heading3)
@@ -717,6 +931,7 @@ class MainWindow(QMainWindow):
         return FormatConfig(
             skip_cover_and_toc=self.skip_cover_toc_chk.isChecked(),
             detect_headings_by_regex=self.detect_heading_chk.isChecked(),
+            detect_headings_by_visual=self.detect_visual_chk.isChecked(),
             apply_typography=self.apply_typo_chk.isChecked(),
             heading1=self.h1_editor.dump_style(),
             heading2=self.h2_editor.dump_style(),
@@ -794,6 +1009,32 @@ class MainWindow(QMainWindow):
         self.log_view.append(msg)
         self.log_view.moveCursor(QTextCursor.End)
 
+    def _open_preview_dialog(self) -> None:
+        if self.file_list.count() == 0:
+            QMessageBox.warning(self, "提示", "请先拖入或添加一个 .docx 文件再预览识别结果。")
+            return
+        selected = self.file_list.selectedItems()
+        item = selected[0] if selected else self.file_list.item(0)
+        file_key = item.data(Qt.UserRole)
+        docx_path = Path(file_key)
+        cfg = self._collect_config_from_ui()
+
+        try:
+            dlg = PreviewDialog(docx_path, cfg, existing_overrides=self.file_overrides.get(file_key), parent=self)
+        except Exception as exc:
+            QMessageBox.critical(self, "读取失败", f"无法解析文档：{exc}")
+            return
+
+        if dlg.exec_() == QDialog.Accepted:
+            if dlg.overrides:
+                self.file_overrides[file_key] = dict(dlg.overrides)
+                self._append_log("info", f"已为 {docx_path.name} 保存 {len(dlg.overrides)} 处手动段落分类微调。")
+            else:
+                self.file_overrides.pop(file_key, None)
+                self._append_log("info", f"已清除 {docx_path.name} 的手动微调标记。")
+            if dlg.run_immediately:
+                self._start_processing()
+
     def _start_processing(self) -> None:
         if self.file_list.count() == 0:
             QMessageBox.warning(self, "提示", "请先拖入或添加至少一个 .docx 文件。")
@@ -810,7 +1051,7 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(False)
         self.run_btn.setText("正在处理中…")
 
-        self.worker = FormatWorker(files, cfg, out_dir)
+        self.worker = FormatWorker(files, cfg, out_dir, file_overrides=self.file_overrides)
         self.worker.log_signal.connect(self._append_log)
         self.worker.progress_signal.connect(lambda cur, tot: self.progress_bar.setValue(cur))
         self.worker.finished_signal.connect(self._on_finished)
