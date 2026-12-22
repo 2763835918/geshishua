@@ -1,0 +1,200 @@
+"""Phase 2: Windows Word COM 自动化引擎（MathType 静默转公式 + 全篇域更新）。"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, List, Optional
+
+from .config import FormatConfig
+
+
+LogCallback = Callable[[str, str], None]
+
+# 匹配 $$...$$、\[...\]、$...$（忽略空美元或纯数字价格如 $100）
+RE_TEX_SPAN = re.compile(
+    r"(\$\$[^$]+?\$\$|\\\[[\s\S]+?\\\]|\$(?!\s)(?:[^$\\]|\\.)+?(?<!\s)\$)"
+)
+
+
+@dataclass
+class WordComStats:
+    mathtype_available: bool = False
+    equations_converted: int = 0
+    equations_failed: int = 0
+    fields_updated: bool = False
+    warnings: List[str] = field(default_factory=list)
+
+
+def _looks_like_currency(tex_inner: str) -> bool:
+    """过滤诸如 $100 或 $12.50 等货币文本，避免误伤普通正文。"""
+    s = tex_inner.strip()
+    return bool(re.fullmatch(r"\d+(?:,\d{3})*(?:\.\d+)?", s))
+
+
+def _is_mathtype_loaded(word_app) -> bool:
+    try:
+        for addin in word_app.AddIns:
+            if addin.Installed and "mathtype" in str(addin.Name).lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _update_all_fields(wdoc) -> None:
+    """全篇刷新正文、页眉页脚、文本框中的全部 Word 域（SEQ / STYLEREF / REF）。"""
+    try:
+        wdoc.Fields.Update()
+    except Exception:
+        pass
+
+    try:
+        for story in wdoc.StoryRanges:
+            curr = story
+            while curr is not None:
+                try:
+                    curr.Fields.Update()
+                except Exception:
+                    pass
+                try:
+                    curr = curr.NextStoryRange
+                except Exception:
+                    break
+    except Exception:
+        pass
+
+
+def _convert_tex_in_paragraph(word_app, wdoc, para, stats: WordComStats) -> None:
+    """
+    在单个 Word 段落内将所有 LaTeX 公式（$$...$$ / \[...\] / $...$）
+    静默替换为真正的 MathType OLE 公式对象，同时保留段落其余文字与制表位编号。
+    """
+    # 从后往前替换，避免前面长度变化导致后续字符索引偏移
+    p_range = para.Range
+    text = p_range.Text
+    if "$" not in text and r"\[" not in text:
+        return
+
+    matches = list(RE_TEX_SPAN.finditer(text))
+    if not matches:
+        return
+
+    for m in reversed(matches):
+        token = m.group(0)
+        # 统一规范为单 $...$，避免 MTCommand_TeXToggle 在含制表位/编号的段落中残留外层 $
+        if token.startswith("$$") and token.endswith("$$"):
+            inner = token[2:-2].strip()
+        elif token.startswith(r"\[") and token.endswith(r"\]"):
+            inner = token[2:-2].strip()
+        else:
+            inner = token[1:-1].strip()
+            if _looks_like_currency(inner):
+                continue
+
+        if not inner:
+            continue
+
+        start_pos = p_range.Start + m.start()
+        end_pos = p_range.Start + m.end()
+        try:
+            target_rng = wdoc.Range(start_pos, end_pos)
+            normalized = f"${inner}$"
+            if target_rng.Text != normalized:
+                target_rng.Text = normalized
+                target_rng = wdoc.Range(start_pos, start_pos + len(normalized))
+
+            target_rng.Select()
+            word_app.Run("MTCommand_TeXToggle")
+            stats.equations_converted += 1
+        except Exception as exc:
+            stats.equations_failed += 1
+            stats.warnings.append(f"公式转 MathType 失败（{token[:30]}）：{exc}")
+
+
+def process_word_com(
+    docx_path: Path,
+    config: FormatConfig,
+    log: Optional[LogCallback] = None,
+) -> WordComStats:
+    """在后台调用本机 Microsoft Word 执行 MathType 公式转换与全篇域刷新。"""
+    import pythoncom
+    import win32com.client
+
+    def _emit(level: str, msg: str) -> None:
+        if log is not None:
+            log(level, msg)
+
+    stats = WordComStats()
+    pythoncom.CoInitialize()
+    word_app = None
+    wdoc = None
+    try:
+        word_app = win32com.client.DispatchEx("Word.Application")
+        word_app.Visible = False
+        word_app.DisplayAlerts = 0  # wdAlertsNone
+        try:
+            word_app.ScreenUpdating = False
+        except Exception:
+            pass
+
+        wdoc = word_app.Documents.Open(str(docx_path.resolve()))
+
+        if config.convert_to_mathtype and (config.convert_omml_equations or config.convert_latex_equations):
+            stats.mathtype_available = _is_mathtype_loaded(word_app)
+            if not stats.mathtype_available:
+                stats.warnings.append(
+                    "未检测到已加载的 MathType Word 插件（MathType Commands），已跳过公式转换。"
+                )
+            else:
+                _emit("info", "      已检测到 MathType 插件，正在静默转换公式…")
+                # 遍历正文段落
+                para_count = wdoc.Paragraphs.Count
+                for idx in range(1, para_count + 1):
+                    _convert_tex_in_paragraph(word_app, wdoc, wdoc.Paragraphs(idx), stats)
+
+                # 遍历表格单元格中的段落
+                for t_idx in range(1, wdoc.Tables.Count + 1):
+                    tbl = wdoc.Tables(t_idx)
+                    for cell in tbl.Range.Cells:
+                        for p_idx in range(1, cell.Range.Paragraphs.Count + 1):
+                            _convert_tex_in_paragraph(word_app, wdoc, cell.Range.Paragraphs(p_idx), stats)
+
+                # 若开启基线/行距保护，确保含公式的独立公式段落不被固定行距截断
+                if config.fix_equation_baseline:
+                    for idx in range(1, wdoc.Paragraphs.Count + 1):
+                        p = wdoc.Paragraphs(idx)
+                        if p.Range.InlineShapes.Count > 0 and "\t" in p.Range.Text:
+                            # 独立公式段落（带制表位）使用单倍行距，防止分数/积分被固定行距裁切
+                            try:
+                                p.Format.LineSpacingRule = 0  # wdLineSpaceSingle
+                            except Exception:
+                                pass
+
+                _emit(
+                    "info",
+                    f"      MathType 转换完成：成功 {stats.equations_converted} 个"
+                    + (f"，失败 {stats.equations_failed} 个" if stats.equations_failed else ""),
+                )
+
+        if config.update_fields_via_word:
+            _update_all_fields(wdoc)
+            stats.fields_updated = True
+            _emit("info", "      已完成全篇域刷新（自动编号与交叉引用已生效）。")
+
+        wdoc.Save()
+    finally:
+        if wdoc is not None:
+            try:
+                wdoc.Close(False)
+            except Exception:
+                pass
+        if word_app is not None:
+            try:
+                word_app.Quit(False)
+            except Exception:
+                pass
+        pythoncom.CoUninitialize()
+
+    return stats

@@ -1,0 +1,955 @@
+"""Phase 1: 基于 python-docx 的文档排版、图表居中、三线表、自动编号与交叉引用引擎。"""
+
+from __future__ import annotations
+
+import copy
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from docx import Document
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Pt
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+
+from .config import FormatConfig, TextStyleConfig
+from .omml_to_latex import omml_to_latex
+
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+O_NS = "urn:schemas-microsoft-com:office:office"
+
+
+ALIGN_MAP = {
+    "left": WD_ALIGN_PARAGRAPH.LEFT,
+    "center": WD_ALIGN_PARAGRAPH.CENTER,
+    "right": WD_ALIGN_PARAGRAPH.RIGHT,
+    "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
+}
+
+
+@dataclass
+class AnchorItem:
+    kind: str  # "fig" | "tbl" | "eq"
+    old_num: str
+    bookmark: str
+    block_idx: int
+    display_text: str
+
+
+@dataclass
+class DocxProcessStats:
+    headings_formatted: int = 0
+    headings_promoted: int = 0
+    body_paragraphs_formatted: int = 0
+    figures_centered: int = 0
+    tables_formatted: int = 0
+    fig_captions_numbered: int = 0
+    tbl_captions_numbered: int = 0
+    missing_captions_added: int = 0
+    cross_refs_replaced: int = 0
+    cross_refs_relative: int = 0
+    equations_numbered: int = 0
+    eq_cross_refs_replaced: int = 0
+    warnings: List[str] = field(default_factory=list)
+
+
+# 标题正则（用于将纯文本标题提升为 Word 标题 1/2/3）
+RE_H1_PATTERNS = [
+    re.compile(r"^第[一二三四五六七八九十百0-9]+[章部分]\s*\S+"),
+    re.compile(r"^[一二三四五六七八九十]+[、.．]\s*\S+"),
+    re.compile(r"^(\d+)[、.．]?\s+[^\d\s].*$"),
+]
+RE_H2_PATTERNS = [
+    re.compile(r"^\d+\.\d+\.?\s*\S+"),
+    re.compile(r"^[（(][一二三四五六七八九十]+[)）]\s*\S+"),
+]
+RE_H3_PATTERNS = [
+    re.compile(r"^\d+\.\d+\.\d+\.?\s*\S+"),
+]
+
+# 题注正则：以 图/表 开头，后接编号（如 图1、图 1-1、表2.1），允许有空格与题注正文
+RE_FIG_CAPTION = re.compile(r"^图\s*([0-9]+(?:[-—.][0-9]+)?)\s*(.*)$")
+RE_TBL_CAPTION = re.compile(r"^表\s*([0-9]+(?:[-—.][0-9]+)?)\s*(.*)$")
+
+# 独立 LaTeX 公式段落正则：$$...$$ 或 \[...\]，末尾可带手打编号 (1) / （1-1） / [1]
+RE_DISPLAY_LATEX = re.compile(
+    r"^\s*(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])\s*(?:[（(\[]\s*([0-9]+(?:[-—.][0-9]+)?)\s*[）)\]])?\s*$"
+)
+RE_MANUAL_EQ_NUM = re.compile(r"^\s*[（(\[]\s*([0-9]+(?:[-—.][0-9]+)?)\s*[）)\]]\s*$")
+
+# 正文交叉引用正则
+RE_FIG_TBL_REF = re.compile(r"(如|见)?(图|表)\s*([0-9]+(?:[-—.][0-9]+)?)")
+RE_EQ_REF = re.compile(r"(公式|式)\s*([（(])\s*([0-9]+(?:[-—.][0-9]+)?)\s*([）)])")
+
+
+def _normalize_num(num: str) -> str:
+    return num.replace("—", "-").replace(".", "-").strip()
+
+
+def _get_or_create_rPr(run_el):
+    rPr = run_el.find(qn("w:rPr"))
+    if rPr is None:
+        rPr = OxmlElement("w:rPr")
+        run_el.insert(0, rPr)
+    return rPr
+
+
+def _apply_run_font(run_el, style: TextStyleConfig) -> None:
+    """设置单个 <w:r> 的中英文字体、字号、加粗、斜体。"""
+    rPr = _get_or_create_rPr(run_el)
+
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+
+    # 清除主题字体属性，防止 Word 主题覆盖指定字体
+    for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+        if qn(f"w:{attr}") in rFonts.attrib:
+            del rFonts.attrib[qn(f"w:{attr}")]
+
+    rFonts.set(qn("w:eastAsia"), style.cn_font)
+    rFonts.set(qn("w:ascii"), style.en_font)
+    rFonts.set(qn("w:hAnsi"), style.en_font)
+    rFonts.set(qn("w:cs"), style.en_font)
+
+    half_pts = str(int(round(style.font_size_pt * 2)))
+    for tag in ("w:sz", "w:szCs"):
+        el = rPr.find(qn(tag))
+        if el is None:
+            el = OxmlElement(tag)
+            rPr.append(el)
+        el.set(qn("w:val"), half_pts)
+
+    for tag, flag in (("w:b", style.bold), ("w:bCs", style.bold), ("w:i", style.italic), ("w:iCs", style.italic)):
+        el = rPr.find(qn(tag))
+        if flag:
+            if el is None:
+                el = OxmlElement(tag)
+                rPr.append(el)
+            if qn("w:val") in el.attrib:
+                del el.attrib[qn("w:val")]
+        else:
+            if el is not None:
+                rPr.remove(el)
+            # 显式设为 false 防止继承样式的粗体/斜体
+            el = OxmlElement(tag)
+            el.set(qn("w:val"), "0")
+            rPr.append(el)
+
+
+def _clear_paragraph_indents(paragraph: Paragraph) -> None:
+    """彻底清除段落的首行缩进、悬挂缩进与左右缩进（含字符单位属性）。"""
+    pPr = paragraph._p.get_or_add_pPr()
+    ind = pPr.find(qn("w:ind"))
+    if ind is None:
+        ind = OxmlElement("w:ind")
+        pPr.append(ind)
+    for attr in ("firstLine", "firstLineChars", "hanging", "hangingChars", "left", "leftChars", "right", "rightChars"):
+        if qn(f"w:{attr}") in ind.attrib:
+            del ind.attrib[qn(f"w:{attr}")]
+    ind.set(qn("w:firstLine"), "0")
+    ind.set(qn("w:firstLineChars"), "0")
+    ind.set(qn("w:left"), "0")
+
+
+def _apply_paragraph_style(paragraph: Paragraph, style: TextStyleConfig, format_runs: bool = True) -> None:
+    """将 TextStyleConfig 应用到段落及其普通文本 runs。"""
+    pf = paragraph.paragraph_format
+    pf.alignment = ALIGN_MAP.get(style.alignment, WD_ALIGN_PARAGRAPH.LEFT)
+    pf.space_before = Pt(style.space_before_pt)
+    pf.space_after = Pt(style.space_after_pt)
+
+    if style.line_spacing_mode == "exact":
+        pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+        pf.line_spacing = Pt(style.line_spacing_value)
+    else:
+        pf.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+        pf.line_spacing = style.line_spacing_value
+
+    _clear_paragraph_indents(paragraph)
+    if style.first_line_indent_chars > 0:
+        pPr = paragraph._p.get_or_add_pPr()
+        ind = pPr.find(qn("w:ind"))
+        ind.set(qn("w:firstLineChars"), str(int(round(style.first_line_indent_chars * 100))))
+        ind.set(qn("w:firstLine"), str(int(round(style.first_line_indent_chars * style.font_size_pt * 20))))
+
+    if format_runs:
+        for r_el in paragraph._p.findall(qn("w:r")):
+            # 不破坏嵌入的 MathType OLE 对象或图片 run 的内部结构，仅格式化文字/域 run
+            if r_el.find(qn("w:object")) is not None or r_el.find(qn("w:drawing")) is not None:
+                continue
+            _apply_run_font(r_el, style)
+
+
+def _has_mathtype_ole(p_el) -> bool:
+    for ole in p_el.iter(f"{{{O_NS}}}OLEObject"):
+        prog_id = (ole.get("ProgID") or "").lower()
+        if "equation" in prog_id or "mathtype" in prog_id:
+            return True
+    return False
+
+
+def _has_image(p_el) -> bool:
+    """判断段落是否包含真正的图片（排除 MathType OLE 公式对象）。"""
+    if p_el.find(f".//{qn('w:drawing')}") is not None:
+        return True
+    if p_el.find(f".//{qn('w:pict')}") is not None and not _has_mathtype_ole(p_el):
+        return True
+    return False
+
+
+def _has_omml(p_el) -> bool:
+    return (
+        p_el.find(f".//{{{M_NS}}}oMath") is not None
+        or p_el.find(f".//{{{M_NS}}}oMathPara") is not None
+    )
+
+
+def _get_heading_level_from_style(paragraph: Paragraph) -> Optional[int]:
+    name = (paragraph.style.name or "").strip().lower()
+    if name in ("heading 1", "标题 1", "标题1"):
+        return 1
+    if name in ("heading 2", "标题 2", "标题2"):
+        return 2
+    if name in ("heading 3", "标题 3", "标题3"):
+        return 3
+    return None
+
+
+def _detect_heading_level_by_text(text: str) -> Optional[int]:
+    t = text.strip()
+    if not t or len(t) > 60:
+        return None
+    if t[-1] in "。！？；，,.;!?":
+        return None
+    # 排除题注
+    if RE_FIG_CAPTION.match(t) or RE_TBL_CAPTION.match(t):
+        return None
+    for pat in RE_H3_PATTERNS:
+        if pat.match(t):
+            return 3
+    for pat in RE_H2_PATTERNS:
+        if pat.match(t):
+            return 2
+    for pat in RE_H1_PATTERNS:
+        if pat.match(t):
+            return 1
+    return None
+
+
+def _set_heading_style(doc: Document, paragraph: Paragraph, level: int) -> None:
+    candidates = [f"Heading {level}", f"标题 {level}", f"标题{level}"]
+    for name in candidates:
+        try:
+            paragraph.style = doc.styles[name]
+            return
+        except KeyError:
+            continue
+
+
+def _make_text_run(text: str, style: Optional[TextStyleConfig] = None):
+    r = OxmlElement("w:r")
+    if style is not None:
+        _apply_run_font(r, style)
+    t = OxmlElement("w:t")
+    if text.startswith(" ") or text.endswith(" ") or "  " in text:
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = text
+    r.append(t)
+    return r
+
+
+def _make_tab_run(style: Optional[TextStyleConfig] = None):
+    r = OxmlElement("w:r")
+    if style is not None:
+        _apply_run_font(r, style)
+    r.append(OxmlElement("w:tab"))
+    return r
+
+
+def _make_field_runs(instr: str, display_text: str, style: Optional[TextStyleConfig] = None) -> List[OxmlElement]:
+    """构造标准 Word 域（begin / instrText / separate / display / end）。"""
+    r_begin = OxmlElement("w:r")
+    fld_begin = OxmlElement("w:fldChar")
+    fld_begin.set(qn("w:fldCharType"), "begin")
+    r_begin.append(fld_begin)
+
+    r_instr = OxmlElement("w:r")
+    instr_el = OxmlElement("w:instrText")
+    instr_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    instr_el.text = f" {instr} "
+    r_instr.append(instr_el)
+
+    r_sep = OxmlElement("w:r")
+    fld_sep = OxmlElement("w:fldChar")
+    fld_sep.set(qn("w:fldCharType"), "separate")
+    r_sep.append(fld_sep)
+
+    r_val = _make_text_run(display_text, style)
+
+    r_end = OxmlElement("w:r")
+    fld_end = OxmlElement("w:fldChar")
+    fld_end.set(qn("w:fldCharType"), "end")
+    r_end.append(fld_end)
+
+    if style is not None:
+        _apply_run_font(r_begin, style)
+        _apply_run_font(r_instr, style)
+        _apply_run_font(r_sep, style)
+        _apply_run_font(r_end, style)
+
+    return [r_begin, r_instr, r_sep, r_val, r_end]
+
+
+def _make_bookmark_pair(bm_id: int, bm_name: str):
+    start = OxmlElement("w:bookmarkStart")
+    start.set(qn("w:id"), str(bm_id))
+    start.set(qn("w:name"), bm_name)
+    end = OxmlElement("w:bookmarkEnd")
+    end.set(qn("w:id"), str(bm_id))
+    return start, end
+
+
+def _clear_paragraph_children(p_el) -> None:
+    """移除段落中除 <w:pPr> 外的所有子节点。"""
+    for child in list(p_el):
+        if child.tag != qn("w:pPr"):
+            p_el.remove(child)
+
+
+def _apply_three_line_table(table: Table) -> None:
+    """将表格设为标准学术三线表（顶底 1.5pt，表头底线 0.75pt，无竖线与底纹）。"""
+    tblPr = table._tbl.tblPr
+    existing = tblPr.find(qn("w:tblBorders"))
+    if existing is not None:
+        tblPr.remove(existing)
+
+    tbl_borders = parse_xml(
+        f"<w:tblBorders {nsdecls('w')}>"
+        '<w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+        '<w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+        '<w:left w:val="none"/>'
+        '<w:right w:val="none"/>'
+        '<w:insideH w:val="none"/>'
+        '<w:insideV w:val="none"/>'
+        "</w:tblBorders>"
+    )
+    tblPr.append(tbl_borders)
+
+    # 清除所有单元格底纹与局部边框，并给第一行加 0.75pt 下边框
+    for r_idx, row in enumerate(table.rows):
+        for cell in row.cells:
+            tcPr = cell._tc.get_or_add_tcPr()
+            shd = tcPr.find(qn("w:shd"))
+            if shd is not None:
+                tcPr.remove(shd)
+            tcBorders = tcPr.find(qn("w:tcBorders"))
+            if tcBorders is not None:
+                tcPr.remove(tcBorders)
+            if r_idx == 0:
+                tcBorders = parse_xml(
+                    f"<w:tcBorders {nsdecls('w')}>"
+                    '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
+                    "</w:tcBorders>"
+                )
+                tcPr.append(tcBorders)
+
+
+def _get_printable_width_twips(doc: Document) -> int:
+    """计算页面正文可用宽度（单位 twips = 1/20 pt）。"""
+    try:
+        sec = doc.sections[0]
+        width_emu = sec.page_width - sec.left_margin - sec.right_margin
+        return int(round(width_emu / 635))  # 1 twip = 635 EMU
+    except Exception:
+        return 8306  # A4 默认正文宽 ~14.65cm
+
+
+def _set_equation_tab_stops(paragraph: Paragraph, printable_width_twips: int) -> None:
+    """设置居中制表位与右对齐制表位，用于独立公式居中 + 编号右对齐。"""
+    pPr = paragraph._p.get_or_add_pPr()
+    tabs = pPr.find(qn("w:tabs"))
+    if tabs is not None:
+        pPr.remove(tabs)
+    tabs = OxmlElement("w:tabs")
+
+    t_center = OxmlElement("w:tab")
+    t_center.set(qn("w:val"), "center")
+    t_center.set(qn("w:pos"), str(printable_width_twips // 2))
+    tabs.append(t_center)
+
+    t_right = OxmlElement("w:tab")
+    t_right.set(qn("w:val"), "right")
+    t_right.set(qn("w:pos"), str(printable_width_twips))
+    tabs.append(t_right)
+
+    pPr.append(tabs)
+
+
+def _is_display_equation_paragraph(p_el) -> Tuple[bool, str, Optional[str]]:
+    """
+    判断段落是否为独立公式段落。
+    返回: (is_display, kind["omml"|"latex"|"mathtype"], manual_eq_num_or_None)
+    """
+    has_omath_para = p_el.find(f".//{{{M_NS}}}oMathPara") is not None
+    has_omath = p_el.find(f".//{{{M_NS}}}oMath") is not None
+    has_mt = _has_mathtype_ole(p_el)
+
+    # 提取除公式外的纯文本
+    non_math_texts = []
+    for child in p_el:
+        if child.tag == qn("w:r"):
+            if child.find(qn("w:object")) is not None:
+                continue
+            for t in child.findall(qn("w:t")):
+                if t.text:
+                    non_math_texts.append(t.text)
+    plain = "".join(non_math_texts).strip()
+
+    if has_omath_para or has_omath:
+        if not plain:
+            return True, "omml", None
+        m = RE_MANUAL_EQ_NUM.match(plain)
+        if m:
+            return True, "omml", _normalize_num(m.group(1))
+        return False, "", None
+
+    if has_mt:
+        if not plain:
+            return True, "mathtype", None
+        m = RE_MANUAL_EQ_NUM.match(plain)
+        if m:
+            return True, "mathtype", _normalize_num(m.group(1))
+        return False, "", None
+
+    # 检查纯文本独立 LaTeX 公式 $$...$$ 或 \[...\]
+    full_text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
+    m_tex = RE_DISPLAY_LATEX.match(full_text)
+    if m_tex:
+        manual_num = _normalize_num(m_tex.group(2)) if m_tex.group(2) else None
+        return True, "latex", manual_num
+
+    return False, "", None
+
+
+def _rebuild_caption_paragraph(
+    p_el,
+    label: str,
+    seq_name: str,
+    title_text: str,
+    bm_id: int,
+    bm_name: str,
+    chapter_idx: int,
+    seq_num: int,
+    config: FormatConfig,
+) -> str:
+    """将题注段落重写为含书签与 SEQ 域的原生自动编号题注，返回预览文本。"""
+    _clear_paragraph_children(p_el)
+    sep = config.caption_separator
+
+    bm_start, bm_end = _make_bookmark_pair(bm_id, bm_name)
+    p_el.append(bm_start)
+    p_el.append(_make_text_run(f"{label}{sep}", config.caption))
+
+    if config.numbering_mode == "chapter":
+        ch_str = str(max(1, chapter_idx))
+        for r in _make_field_runs(r"STYLEREF 1 \s", ch_str, config.caption):
+            p_el.append(r)
+        p_el.append(_make_text_run("-", config.caption))
+        for r in _make_field_runs(rf"SEQ {seq_name} \* ARABIC \s 1", str(seq_num), config.caption):
+            p_el.append(r)
+        display_num = f"{label}{sep}{ch_str}-{seq_num}"
+    else:
+        for r in _make_field_runs(rf"SEQ {seq_name} \* ARABIC", str(seq_num), config.caption):
+            p_el.append(r)
+        display_num = f"{label}{sep}{seq_num}"
+
+    p_el.append(bm_end)
+
+    clean_title = title_text.strip()
+    if clean_title:
+        p_el.append(_make_text_run(f"  {clean_title}", config.caption))
+
+    return display_num
+
+
+def _rebuild_display_equation_paragraph(
+    paragraph: Paragraph,
+    eq_kind: str,
+    bm_id: int,
+    bm_name: str,
+    chapter_idx: int,
+    eq_seq: int,
+    printable_width_twips: int,
+    config: FormatConfig,
+) -> str:
+    """将独立公式段落排版为“居中公式 + 右对齐自动编号 (1) / (1-1)”。"""
+    p_el = paragraph._p
+    formula_nodes = []
+
+    if eq_kind == "omml":
+        # 如果需要转为 MathType，直接将 OMML 转为 $LaTeX$ 交由 Phase 2 静默转为 MathType OLE；
+        # 否则拆出 <m:oMathPara> 内部 <m:oMath> 保留为 Word 原生公式并支持制表位右编号
+        want_mt = config.convert_to_mathtype and config.convert_omml_equations
+        for child in list(p_el):
+            if child.tag == f"{{{M_NS}}}oMathPara":
+                for om in child.findall(f"{{{M_NS}}}oMath"):
+                    if want_mt:
+                        tex = omml_to_latex(om)
+                        if tex:
+                            formula_nodes.append(_make_text_run(f"${tex}$", config.body))
+                            continue
+                    formula_nodes.append(copy.deepcopy(om))
+            elif child.tag == f"{{{M_NS}}}oMath":
+                if want_mt:
+                    tex = omml_to_latex(child)
+                    if tex:
+                        formula_nodes.append(_make_text_run(f"${tex}$", config.body))
+                        continue
+                formula_nodes.append(copy.deepcopy(child))
+    elif eq_kind == "mathtype":
+        for child in list(p_el):
+            if child.tag == qn("w:r") and child.find(qn("w:object")) is not None:
+                formula_nodes.append(copy.deepcopy(child))
+    elif eq_kind == "latex":
+        full_text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
+        m_tex = RE_DISPLAY_LATEX.match(full_text)
+        tex_str = m_tex.group(1).strip() if m_tex else full_text
+        formula_nodes.append(_make_text_run(tex_str, config.body))
+
+    _clear_paragraph_children(p_el)
+    _clear_paragraph_indents(paragraph)
+    paragraph.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    paragraph.paragraph_format.space_before = Pt(4.0)
+    paragraph.paragraph_format.space_after = Pt(4.0)
+    _set_equation_tab_stops(paragraph, printable_width_twips)
+
+    p_el.append(_make_tab_run(config.body))
+    for node in formula_nodes:
+        p_el.append(node)
+    p_el.append(_make_tab_run(config.body))
+
+    bm_start, bm_end = _make_bookmark_pair(bm_id, bm_name)
+    p_el.append(bm_start)
+    p_el.append(_make_text_run("(", config.body))
+    if config.numbering_mode == "chapter":
+        ch_str = str(max(1, chapter_idx))
+        for r in _make_field_runs(r"STYLEREF 1 \s", ch_str, config.body):
+            p_el.append(r)
+        p_el.append(_make_text_run("-", config.body))
+        for r in _make_field_runs(r"SEQ Equation \* ARABIC \s 1", str(eq_seq), config.body):
+            p_el.append(r)
+        display_num = f"({ch_str}-{eq_seq})"
+    else:
+        for r in _make_field_runs(r"SEQ Equation \* ARABIC", str(eq_seq), config.body):
+            p_el.append(r)
+        display_num = f"({eq_seq})"
+    p_el.append(_make_text_run(")", config.body))
+    p_el.append(bm_end)
+
+    return display_num
+
+
+def _is_plain_text_run(el) -> bool:
+    """判断节点是否为仅含文本的 <w:r>（不含公式/图片/域/对象/制表符）。"""
+    if el.tag != qn("w:r"):
+        return False
+    for child in el:
+        if child.tag not in (qn("w:rPr"), qn("w:t")):
+            return False
+    return True
+
+
+def _relative_label(prefix: str, kind_char: str, is_above: bool) -> str:
+    pos = "上" if is_above else "下"
+    if prefix:
+        return f"{prefix}{pos}{kind_char}"
+    return f"{pos}{kind_char}"
+
+
+def _find_nearest_anchor(anchors: List[AnchorItem], current_block: int) -> Optional[AnchorItem]:
+    if not anchors:
+        return None
+    # 优先就近，距离相同时优先取下方（常见行文习惯“如下图所示”）
+    return min(anchors, key=lambda a: (abs(a.block_idx - current_block), 0 if a.block_idx > current_block else 1))
+
+
+def _replace_refs_in_paragraph(
+    p_el,
+    block_idx: int,
+    fig_map: Dict[str, AnchorItem],
+    tbl_map: Dict[str, AnchorItem],
+    eq_map: Dict[str, AnchorItem],
+    fig_list: List[AnchorItem],
+    tbl_list: List[AnchorItem],
+    config: FormatConfig,
+    stats: DocxProcessStats,
+) -> None:
+    """在保留行内公式、图片、已有域的前提下，替换段落中的图表与公式交叉引用。"""
+    children = list(p_el)
+    new_children = []
+    i = 0
+
+    while i < len(children):
+        el = children[i]
+        if not _is_plain_text_run(el):
+            new_children.append(el)
+            i += 1
+            continue
+
+        # 合并连续纯文本 run，避免 Word 把 "图" 和 "1" 拆在两个 run 里导致正则漏匹配
+        text_parts = []
+        j = i
+        while j < len(children) and _is_plain_text_run(children[j]):
+            for t in children[j].findall(qn("w:t")):
+                if t.text:
+                    text_parts.append(t.text)
+            j += 1
+        segment = "".join(text_parts)
+
+        # 构建该段纯文本中的所有替换切片
+        replacements = []  # (start, end, List[OxmlElement])
+
+        if config.enable_cross_ref:
+            for m in RE_FIG_TBL_REF.finditer(segment):
+                prefix = m.group(1) or ""
+                kind_char = m.group(2)
+                raw_num = _normalize_num(m.group(3))
+                amap = fig_map if kind_char == "图" else tbl_map
+                alist = fig_list if kind_char == "图" else tbl_list
+                matched = amap.get(raw_num)
+
+                if config.cross_ref_mode == "relative_pos":
+                    target = matched or _find_nearest_anchor(alist, block_idx)
+                    if target is not None:
+                        is_above = target.block_idx < block_idx
+                        rep_str = _relative_label(prefix, kind_char, is_above)
+                        replacements.append((m.start(), m.end(), [_make_text_run(rep_str, config.body)]))
+                        stats.cross_refs_relative += 1
+                    else:
+                        stats.warnings.append(f"未找到可关联的{kind_char}位置，跳过引用：“{m.group(0)}”")
+                elif config.cross_ref_mode == "exact_ref":
+                    if matched is not None:
+                        nodes = []
+                        if prefix:
+                            nodes.append(_make_text_run(prefix, config.body))
+                        nodes.extend(_make_field_runs(rf"REF {matched.bookmark} \h", matched.display_text, config.body))
+                        replacements.append((m.start(), m.end(), nodes))
+                        stats.cross_refs_replaced += 1
+                    else:
+                        snippet = segment[max(0, m.start() - 8) : min(len(segment), m.end() + 8)]
+                        stats.warnings.append(f"交叉引用未匹配到题注：“{m.group(0)}”（上下文：…{snippet}…）")
+                elif config.cross_ref_mode == "hybrid_fallback":
+                    if matched is not None:
+                        nodes = []
+                        if prefix:
+                            nodes.append(_make_text_run(prefix, config.body))
+                        nodes.extend(_make_field_runs(rf"REF {matched.bookmark} \h", matched.display_text, config.body))
+                        replacements.append((m.start(), m.end(), nodes))
+                        stats.cross_refs_replaced += 1
+                    else:
+                        target = _find_nearest_anchor(alist, block_idx)
+                        if target is not None:
+                            is_above = target.block_idx < block_idx
+                            rep_str = _relative_label(prefix, kind_char, is_above)
+                            replacements.append((m.start(), m.end(), [_make_text_run(rep_str, config.body)]))
+                            stats.cross_refs_relative += 1
+                            stats.warnings.append(
+                                f"未匹配到题注“{m.group(0)}”，已降级替换为“{rep_str}”"
+                            )
+
+        if config.enable_equation_cross_ref and config.auto_number_equations:
+            for m in RE_EQ_REF.finditer(segment):
+                prefix = m.group(1)
+                raw_num = _normalize_num(m.group(3))
+                matched = eq_map.get(raw_num)
+                if matched is not None:
+                    nodes = [_make_text_run(prefix, config.body)]
+                    nodes.extend(_make_field_runs(rf"REF {matched.bookmark} \h", matched.display_text, config.body))
+                    replacements.append((m.start(), m.end(), nodes))
+                    stats.eq_cross_refs_replaced += 1
+                else:
+                    snippet = segment[max(0, m.start() - 8) : min(len(segment), m.end() + 8)]
+                    stats.warnings.append(f"公式交叉引用未匹配：“{m.group(0)}”（上下文：…{snippet}…）")
+
+        if not replacements:
+            new_children.extend(children[i:j])
+        else:
+            replacements.sort(key=lambda x: x[0])
+            pos = 0
+            for start, end, nodes in replacements:
+                if start < pos:
+                    continue
+                if start > pos:
+                    new_children.append(_make_text_run(segment[pos:start], config.body))
+                new_children.extend(nodes)
+                pos = end
+            if pos < len(segment):
+                new_children.append(_make_text_run(segment[pos:], config.body))
+
+        i = j
+
+    # 写回段落
+    for child in list(p_el):
+        if child.tag != qn("w:pPr"):
+            p_el.remove(child)
+    for node in new_children:
+        if node.tag != qn("w:pPr"):
+            p_el.append(node)
+
+
+def _insert_paragraph_before(ref_el, doc: Document) -> Paragraph:
+    new_p = OxmlElement("w:p")
+    ref_el.addprevious(new_p)
+    return Paragraph(new_p, doc._body)
+
+
+def _insert_paragraph_after(ref_el, doc: Document) -> Paragraph:
+    new_p = OxmlElement("w:p")
+    ref_el.addnext(new_p)
+    return Paragraph(new_p, doc._body)
+
+
+def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> DocxProcessStats:
+    """执行 Phase 1 文档排版、图表处理、自动编号与交叉引用。"""
+    doc = Document(str(input_path))
+    stats = DocxProcessStats()
+
+    printable_width_twips = _get_printable_width_twips(doc)
+
+    # 先找出已有最大书签 ID，避免冲突
+    bm_id_counter = 100
+    for bm in doc.element.body.iter(qn("w:bookmarkStart")):
+        try:
+            bm_id_counter = max(bm_id_counter, int(bm.get(qn("w:id"), "0")) + 1)
+        except ValueError:
+            pass
+
+    # 第一遍：收集块级元素，识别标题、图片、表格、题注、独立公式
+    body_el = doc.element.body
+
+    # 如开启“为无题注图表补占位题注”，先安全补齐占位题注段落
+    if config.auto_number_captions and config.add_missing_captions:
+        blocks_snapshot = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
+        for idx, el in enumerate(blocks_snapshot):
+            if el.tag == qn("w:p") and _has_image(el):
+                # 看下一块是不是图注
+                next_is_cap = False
+                if idx + 1 < len(blocks_snapshot) and blocks_snapshot[idx + 1].tag == qn("w:p"):
+                    next_text = "".join(t.text or "" for t in blocks_snapshot[idx + 1].iter(qn("w:t"))).strip()
+                    if RE_FIG_CAPTION.match(next_text):
+                        next_is_cap = True
+                if not next_is_cap:
+                    cap_p = _insert_paragraph_after(el, doc)
+                    cap_p.text = "图 0 待补充图名"
+                    stats.missing_captions_added += 1
+            elif el.tag == qn("w:tbl"):
+                # 看上一块是不是表注
+                prev_is_cap = False
+                if idx - 1 >= 0 and blocks_snapshot[idx - 1].tag == qn("w:p"):
+                    prev_text = "".join(t.text or "" for t in blocks_snapshot[idx - 1].iter(qn("w:t"))).strip()
+                    if RE_TBL_CAPTION.match(prev_text):
+                        prev_is_cap = True
+                if not prev_is_cap:
+                    cap_p = _insert_paragraph_before(el, doc)
+                    cap_p.text = "表 0 待补充表名"
+                    stats.missing_captions_added += 1
+
+    # 重新遍历块级元素执行排版与自动编号
+    blocks = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
+    chapter_idx = 0
+    fig_seq = 0
+    tbl_seq = 0
+    eq_seq = 0
+
+    fig_map: Dict[str, AnchorItem] = {}
+    tbl_map: Dict[str, AnchorItem] = {}
+    eq_map: Dict[str, AnchorItem] = {}
+    fig_list: List[AnchorItem] = []
+    tbl_list: List[AnchorItem] = []
+
+    caption_p_els = set()
+    heading_p_els = set()
+    equation_p_els = set()
+    image_p_els = set()
+
+    for block_idx, el in enumerate(blocks):
+        if el.tag == qn("w:tbl"):
+            table = Table(el, doc._body)
+            if config.center_tables:
+                table.alignment = WD_TABLE_ALIGNMENT.CENTER
+                tblPr = table._tbl.tblPr
+                tblInd = tblPr.find(qn("w:tblInd"))
+                if tblInd is not None:
+                    tblPr.remove(tblInd)
+                tblInd = OxmlElement("w:tblInd")
+                tblInd.set(qn("w:w"), "0")
+                tblInd.set(qn("w:type"), "dxa")
+                tblPr.append(tblInd)
+
+            for r_idx, row in enumerate(table.rows):
+                for cell in row.cells:
+                    for cp in cell.paragraphs:
+                        if config.center_tables:
+                            _clear_paragraph_indents(cp)
+                        if config.format_table_font:
+                            cell_style = copy.copy(config.table_text)
+                            if r_idx == 0 and config.three_line_table:
+                                cell_style.bold = True
+                            _apply_paragraph_style(cp, cell_style, format_runs=True)
+
+            if config.three_line_table:
+                _apply_three_line_table(table)
+
+            stats.tables_formatted += 1
+            continue
+
+        # 段落处理
+        para = Paragraph(el, doc._body)
+        text = para.text.strip()
+
+        # 1) 图片段落
+        if _has_image(el) and not text:
+            image_p_els.add(el)
+            if config.center_figures:
+                _clear_paragraph_indents(para)
+                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                stats.figures_centered += 1
+            continue
+
+        # 2) 独立公式段落
+        is_disp_eq, eq_kind, manual_eq_num = _is_display_equation_paragraph(el)
+        if is_disp_eq:
+            equation_p_els.add(el)
+            if config.auto_number_equations:
+                eq_seq += 1
+                bm_name = f"_RefEq_{len(eq_map) + 1}"
+                display_num = _rebuild_display_equation_paragraph(
+                    para,
+                    eq_kind,
+                    bm_id_counter,
+                    bm_name,
+                    chapter_idx,
+                    eq_seq,
+                    printable_width_twips,
+                    config,
+                )
+                bm_id_counter += 1
+                key = manual_eq_num or str(eq_seq)
+                eq_map[key] = AnchorItem("eq", key, bm_name, block_idx, display_num)
+                stats.equations_numbered += 1
+            continue
+
+        # 3) 图表题注段落
+        m_fig = RE_FIG_CAPTION.match(text) if text and len(text) <= 120 else None
+        m_tbl = RE_TBL_CAPTION.match(text) if text and len(text) <= 120 else None
+
+        if m_fig:
+            caption_p_els.add(el)
+            if config.auto_number_captions:
+                fig_seq += 1
+                old_num = _normalize_num(m_fig.group(1))
+                title_text = m_fig.group(2)
+                bm_name = f"_RefFig_{len(fig_list) + 1}"
+                display_num = _rebuild_caption_paragraph(
+                    el, "图", "Figure", title_text, bm_id_counter, bm_name, chapter_idx, fig_seq, config
+                )
+                bm_id_counter += 1
+                item = AnchorItem("fig", old_num, bm_name, block_idx, display_num)
+                fig_list.append(item)
+                if old_num != "0":
+                    fig_map[old_num] = item
+                stats.fig_captions_numbered += 1
+            if config.apply_typography or config.center_figures:
+                _apply_paragraph_style(para, config.caption, format_runs=True)
+            continue
+
+        if m_tbl:
+            caption_p_els.add(el)
+            if config.auto_number_captions:
+                tbl_seq += 1
+                old_num = _normalize_num(m_tbl.group(1))
+                title_text = m_tbl.group(2)
+                bm_name = f"_RefTbl_{len(tbl_list) + 1}"
+                display_num = _rebuild_caption_paragraph(
+                    el, "表", "Table", title_text, bm_id_counter, bm_name, chapter_idx, tbl_seq, config
+                )
+                bm_id_counter += 1
+                item = AnchorItem("tbl", old_num, bm_name, block_idx, display_num)
+                tbl_list.append(item)
+                if old_num != "0":
+                    tbl_map[old_num] = item
+                stats.tbl_captions_numbered += 1
+            if config.apply_typography or config.center_tables:
+                _apply_paragraph_style(para, config.caption, format_runs=True)
+            continue
+
+        # 4) 标题识别与格式化
+        h_level = _get_heading_level_from_style(para)
+        if h_level is None and config.detect_headings_by_regex and text:
+            detected = _detect_heading_level_by_text(text)
+            if detected is not None:
+                _set_heading_style(doc, para, detected)
+                h_level = detected
+                stats.headings_promoted += 1
+
+        if h_level is not None:
+            heading_p_els.add(el)
+            if h_level == 1:
+                chapter_idx += 1
+                if config.numbering_mode == "chapter":
+                    fig_seq = 0
+                    tbl_seq = 0
+                    eq_seq = 0
+            if config.apply_typography:
+                h_style = {1: config.heading1, 2: config.heading2, 3: config.heading3}[h_level]
+                _apply_paragraph_style(para, h_style, format_runs=True)
+                stats.headings_formatted += 1
+            continue
+
+        # 5) 普通正文段落
+        if text or _has_omml(el) or _has_mathtype_ole(el):
+            if config.apply_typography:
+                _apply_paragraph_style(para, config.body, format_runs=True)
+                stats.body_paragraphs_formatted += 1
+
+    # 第二遍：正文交叉引用替换（此时所有图表与公式的 block_idx 和书签都已建好）
+    if config.enable_cross_ref or (config.enable_equation_cross_ref and config.auto_number_equations):
+        for block_idx, el in enumerate(blocks):
+            if el.tag != qn("w:p"):
+                continue
+            if el in caption_p_els or el in heading_p_els or el in equation_p_els or el in image_p_els:
+                continue
+            _replace_refs_in_paragraph(
+                el, block_idx, fig_map, tbl_map, eq_map, fig_list, tbl_list, config, stats
+            )
+
+    # 第三遍：若开启“Word 原生公式转 MathType”，将正文及表格单元格中剩余的行内/未编号 OMML 转为 $LaTeX$
+    if config.convert_to_mathtype and config.convert_omml_equations:
+        def _replace_omml_in_p(p_el, run_style: TextStyleConfig) -> None:
+            for child in list(p_el):
+                if child.tag in (f"{{{M_NS}}}oMath", f"{{{M_NS}}}oMathPara"):
+                    tex = omml_to_latex(child)
+                    if tex:
+                        r_tex = _make_text_run(f"${tex}$", run_style)
+                        child.addprevious(r_tex)
+                        p_el.remove(child)
+
+        for el in blocks:
+            if el.tag == qn("w:p"):
+                _replace_omml_in_p(el, config.body)
+            elif el.tag == qn("w:tbl"):
+                for p_el in el.iter(qn("w:p")):
+                    _replace_omml_in_p(p_el, config.table_text)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(output_path))
+    return stats

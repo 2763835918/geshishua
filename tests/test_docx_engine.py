@@ -1,0 +1,350 @@
+"""单元测试：formatter/docx_engine.py 标题识别、排版、图表居中、三线表、编号与交叉引用。"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+from docx import Document
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import parse_xml
+from docx.oxml.ns import qn
+from docx.shared import Cm, Pt
+from PIL import Image
+
+from formatter.config import FormatConfig, TextStyleConfig
+from formatter.docx_engine import _detect_heading_level_by_text, process_docx
+
+
+def _png_bytes() -> io.BytesIO:
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 60), color=(40, 120, 200)).save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+def _instrs(doc: Document) -> list[str]:
+    return [el.text.strip() for el in doc.element.body.iter(qn("w:instrText")) if el.text]
+
+
+def test_heading_regex_detection_and_exclusions():
+    # Arrange & Act & Assert
+    assert _detect_heading_level_by_text("第一章 绪论") == 1
+    assert _detect_heading_level_by_text("一、研究背景") == 1
+    assert _detect_heading_level_by_text("1. 引言") == 1
+    assert _detect_heading_level_by_text("1.1 研究意义") == 2
+    assert _detect_heading_level_by_text("（二）实验设计") == 2
+    assert _detect_heading_level_by_text("1.1.1 数据采集") == 3
+
+    # 排除普通长句、句末标点、图注/表注
+    assert _detect_heading_level_by_text("1. 这是一句以句号结尾的普通话。") is None
+    assert _detect_heading_level_by_text("图1 系统架构图") is None
+    assert _detect_heading_level_by_text("表2-1 参数对比") is None
+    assert _detect_heading_level_by_text("1. " + "很长的句子" * 20) is None
+
+
+def test_cn_en_font_split_and_theme_cleared(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    p = doc.add_paragraph("测试 Mixed Text 123")
+    # 故意添加 theme 属性，验证会被清除
+    rPr = p.runs[0]._r.get_or_add_rPr()
+    rFonts = parse_xml(
+        '<w:rFonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia"/>'
+    )
+    rPr.insert(0, rFonts)
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        body=TextStyleConfig(cn_font="仿宋", en_font="Times New Roman", font_size_pt=12.0),
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    process_docx(src, dst, cfg)
+
+    # Assert
+    out = Document(str(dst))
+    out_rFonts = out.paragraphs[0].runs[0]._r.find(f".//{qn('w:rFonts')}")
+    assert out_rFonts.get(qn("w:eastAsia")) == "仿宋"
+    assert out_rFonts.get(qn("w:ascii")) == "Times New Roman"
+    assert out_rFonts.get(qn("w:hAnsi")) == "Times New Roman"
+    assert out_rFonts.get(qn("w:asciiTheme")) is None
+    assert out_rFonts.get(qn("w:eastAsiaTheme")) is None
+
+
+def test_body_indent_vs_figure_and_table_indent_cleared(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    doc.add_paragraph("这是一段正文。")
+    p_img = doc.add_paragraph()
+    p_img.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p_img.paragraph_format.first_line_indent = Pt(28)
+    p_img.add_run().add_picture(_png_bytes(), width=Cm(4))
+
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+    tbl.cell(0, 0).paragraphs[0].text = "表头"
+    tbl.cell(0, 0).paragraphs[0].paragraph_format.first_line_indent = Pt(24)
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(src, dst, FormatConfig(convert_to_mathtype=False, update_fields_via_word=False))
+
+    # Assert
+    out = Document(str(dst))
+    assert stats.figures_centered == 1
+    assert stats.tables_formatted == 1
+    body_ind = out.paragraphs[0]._p.find(f".//{qn('w:ind')}")
+    assert body_ind.get(qn("w:firstLineChars")) == "200"
+
+    img_p = out.paragraphs[1]
+    assert img_p.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    img_ind = img_p._p.find(f".//{qn('w:ind')}")
+    assert img_ind.get(qn("w:firstLine")) == "0"
+    assert img_ind.get(qn("w:firstLineChars")) == "0"
+
+    assert out.tables[0].alignment == WD_TABLE_ALIGNMENT.CENTER
+    cell_ind = out.tables[0].cell(0, 0).paragraphs[0]._p.find(f".//{qn('w:ind')}")
+    assert cell_ind.get(qn("w:firstLine")) == "0"
+
+
+def test_three_line_table_borders_and_bold_header(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "列A"
+    tbl.cell(1, 0).text = "值1"
+    doc.save(str(src))
+
+    # Act
+    process_docx(src, dst, FormatConfig(three_line_table=True, convert_to_mathtype=False))
+
+    # Assert
+    out = Document(str(dst))
+    tbl_borders = out.tables[0]._tbl.tblPr.find(qn("w:tblBorders"))
+    assert tbl_borders.find(qn("w:top")).get(qn("w:sz")) == "12"
+    assert tbl_borders.find(qn("w:bottom")).get(qn("w:sz")) == "12"
+    assert tbl_borders.find(qn("w:insideV")).get(qn("w:val")) == "none"
+    header_tc_borders = out.tables[0].cell(0, 0)._tc.tcPr.find(qn("w:tcBorders"))
+    assert header_tc_borders.find(qn("w:bottom")).get(qn("w:sz")) == "6"
+    # 表头加粗
+    assert out.tables[0].cell(0, 0).paragraphs[0].runs[0]._r.find(f".//{qn('w:b')}") is not None
+
+
+def test_caption_continuous_and_chapter_numbering(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    doc = Document()
+    doc.add_paragraph("1. 第一章")
+    doc.add_paragraph("图1 架构图")
+    doc.add_paragraph("2. 第二章")
+    doc.add_paragraph("表1 参数表")
+    doc.save(str(src))
+
+    # Act - continuous
+    dst_cont = tmp_path / "cont.docx"
+    process_docx(src, dst_cont, FormatConfig(numbering_mode="continuous", convert_to_mathtype=False))
+    cont_instrs = _instrs(Document(str(dst_cont)))
+
+    # Act - chapter
+    dst_chap = tmp_path / "chap.docx"
+    process_docx(src, dst_chap, FormatConfig(numbering_mode="chapter", convert_to_mathtype=False))
+    chap_instrs = _instrs(Document(str(dst_chap)))
+
+    # Assert
+    assert r"SEQ Figure \* ARABIC" in cont_instrs
+    assert r"SEQ Table \* ARABIC" in cont_instrs
+    assert not any("STYLEREF" in s for s in cont_instrs)
+
+    assert r"STYLEREF 1 \s" in chap_instrs
+    assert r"SEQ Figure \* ARABIC \s 1" in chap_instrs
+    assert r"SEQ Table \* ARABIC \s 1" in chap_instrs
+
+
+def test_add_missing_captions_only_when_absent(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    # 第一张图有题注，第二张图无题注
+    p1 = doc.add_paragraph()
+    p1.add_run().add_picture(_png_bytes(), width=Cm(3))
+    doc.add_paragraph("图1 已有图注")
+
+    p2 = doc.add_paragraph()
+    p2.add_run().add_picture(_png_bytes(), width=Cm(3))
+
+    # 无题注表格
+    tbl = doc.add_table(rows=1, cols=1)
+    tbl.cell(0, 0).text = "数据"
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(
+        src, dst, FormatConfig(add_missing_captions=True, convert_to_mathtype=False)
+    )
+
+    # Assert
+    assert stats.missing_captions_added == 2
+    assert stats.fig_captions_numbered == 2
+    assert stats.tbl_captions_numbered == 1
+
+
+def test_display_equation_tab_stops_and_right_numbering(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    doc.add_paragraph("1. 理论推导")
+    doc.add_paragraph("$$a^2 + b^2 = c^2$$ (1)")
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(
+        src,
+        dst,
+        FormatConfig(numbering_mode="chapter", auto_number_equations=True, convert_to_mathtype=False),
+    )
+
+    # Assert
+    assert stats.equations_numbered == 1
+    out = Document(str(dst))
+    eq_p = out.paragraphs[1]
+    tabs = eq_p._p.find(f".//{qn('w:tabs')}")
+    assert tabs is not None
+    tab_vals = [t.get(qn("w:val")) for t in tabs.findall(qn("w:tab"))]
+    assert tab_vals == ["center", "right"]
+    instrs = _instrs(out)
+    assert r"STYLEREF 1 \s" in instrs
+    assert r"SEQ Equation \* ARABIC \s 1" in instrs
+
+
+def test_cross_ref_exact_mode_and_unmatched_warning(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    doc.add_paragraph("如图1所示，另见图88。")
+    doc.add_paragraph("图1 示例图")
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(
+        src, dst, FormatConfig(cross_ref_mode="exact_ref", convert_to_mathtype=False)
+    )
+
+    # Assert
+    assert stats.cross_refs_replaced == 1
+    assert any("图88" in w for w in stats.warnings)
+    out = Document(str(dst))
+    assert r"REF _RefFig_1 \h" in _instrs(out)
+    assert "见图88" in out.paragraphs[0].text
+
+
+def test_cross_ref_relative_position_above_and_below(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    doc.add_paragraph("先看如图1和见表1。")
+    doc.add_paragraph("图1 示意图")
+    doc.add_paragraph("表1 数据表")
+    doc.add_paragraph("回头再看如图1和表1。")
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(
+        src, dst, FormatConfig(cross_ref_mode="relative_pos", convert_to_mathtype=False)
+    )
+
+    # Assert
+    assert stats.cross_refs_relative == 4
+    out = Document(str(dst))
+    assert out.paragraphs[0].text == "先看如下图和见下表。"
+    assert out.paragraphs[3].text == "回头再看如上图和上表。"
+
+
+def test_cross_ref_hybrid_fallback_mode(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    doc.add_paragraph("有效引用如图1，错号引用见图9。")
+    doc.add_paragraph("图1 唯一图片")
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(
+        src, dst, FormatConfig(cross_ref_mode="hybrid_fallback", convert_to_mathtype=False)
+    )
+
+    # Assert
+    assert stats.cross_refs_replaced == 1
+    assert stats.cross_refs_relative == 1
+    assert any("图9" in w for w in stats.warnings)
+    out = Document(str(dst))
+    assert r"REF _RefFig_1 \h" in _instrs(out)
+    assert "见下图" in out.paragraphs[0].text
+
+
+def test_cross_ref_split_across_multiple_runs(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    dst = tmp_path / "out.docx"
+    doc = Document()
+    p = doc.add_paragraph()
+    p.add_run("如")
+    p.add_run("图")
+    p.add_run("1")
+    p.add_run("所示")
+    doc.add_paragraph("图1 拆分测试图")
+    doc.save(str(src))
+
+    # Act
+    stats = process_docx(
+        src, dst, FormatConfig(cross_ref_mode="exact_ref", convert_to_mathtype=False)
+    )
+
+    # Assert
+    assert stats.cross_refs_replaced == 1
+    assert r"REF _RefFig_1 \h" in _instrs(Document(str(dst)))
+
+
+def test_inline_omml_conversion_toggle(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "in.docx"
+    doc = Document()
+    p = doc.add_paragraph("能量满足")
+    p._p.append(
+        parse_xml(
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            "<m:r><m:t>E=mc</m:t></m:r></m:oMath>"
+        )
+    )
+    doc.save(str(src))
+
+    # Act - convert_to_mathtype=True -> OMML 转为 $LaTeX$
+    dst_on = tmp_path / "on.docx"
+    process_docx(src, dst_on, FormatConfig(convert_to_mathtype=True, convert_omml_equations=True))
+
+    # Act - convert_to_mathtype=False -> 保留原 OMML
+    dst_off = tmp_path / "off.docx"
+    process_docx(src, dst_off, FormatConfig(convert_to_mathtype=False))
+
+    # Assert
+    out_on = Document(str(dst_on))
+    assert "$E=mc$" in out_on.paragraphs[0].text
+
+    out_off = Document(str(dst_off))
+    m_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    assert out_off.paragraphs[0]._p.find(f".//{{{m_ns}}}oMath") is not None
