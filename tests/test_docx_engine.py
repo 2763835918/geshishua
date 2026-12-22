@@ -423,3 +423,32 @@ def test_cover_page_and_toc_are_preserved_untouched(tmp_path: Path):
     assert out.tables[1].alignment == WD_TABLE_ALIGNMENT.CENTER
     assert out.tables[1]._tbl.tblPr.find(qn("w:tblBorders")) is not None
 
+
+def test_running_twice_is_idempotent_no_nested_ref_fields(tmp_path: Path):
+    # Arrange: 连续对同一文档刷两次格式，验证不会出现重复编号或嵌套 REF 域
+    src = tmp_path / "doc.docx"
+    pass1 = tmp_path / "pass1.docx"
+    pass2 = tmp_path / "pass2.docx"
+    doc = Document()
+    doc.add_paragraph("1. 引言")
+    doc.add_paragraph("如图1和表1以及式(1)所示。")
+    doc.add_paragraph("图1 测试图")
+    doc.add_paragraph("表1 测试表")
+    doc.add_paragraph("$$a+b=c$$ (1)")
+    doc.save(str(src))
+
+    cfg = FormatConfig(convert_to_mathtype=False, update_fields_via_word=False)
+
+    # Act
+    process_docx(src, pass1, cfg)
+    process_docx(pass1, pass2, cfg)
+
+    # Assert: 第二次重刷后 REF 域数量保持与第一次完全一致，不发生嵌套
+    instrs1 = _instrs(Document(str(pass1)))
+    instrs2 = _instrs(Document(str(pass2)))
+    assert instrs1 == instrs2
+    assert instrs2.count(r"REF _RefFig_1 \h") == 1
+    assert instrs2.count(r"REF _RefTbl_1 \h") == 1
+    assert instrs2.count(r"REF _RefEq_1 \h") == 1
+
+

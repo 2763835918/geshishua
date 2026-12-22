@@ -647,14 +647,26 @@ def _replace_refs_in_paragraph(
     config: FormatConfig,
     stats: DocxProcessStats,
 ) -> None:
-    """在保留行内公式、图片、已有域的前提下，替换段落中的图表与公式交叉引用。"""
+    """在保留行内公式、图片、已有域（防止二次重刷嵌套 REF 域）的前提下，替换段落中的图表与公式交叉引用。"""
     children = list(p_el)
     new_children = []
     i = 0
+    field_depth = 0
+
+    def _update_field_depth(node, depth: int) -> int:
+        for fc in node.findall(qn("w:fldChar")):
+            ftype = fc.get(qn("w:fldCharType"))
+            if ftype == "begin":
+                depth += 1
+            elif ftype == "end":
+                depth = max(0, depth - 1)
+        return depth
 
     while i < len(children):
         el = children[i]
-        if not _is_plain_text_run(el):
+        # 处于 Word 域（begin...end）内部的 run 原样保留，避免二次刷格式时在已有 REF 域内嵌套新域
+        if field_depth > 0 or not _is_plain_text_run(el):
+            field_depth = _update_field_depth(el, field_depth)
             new_children.append(el)
             i += 1
             continue
