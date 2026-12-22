@@ -193,6 +193,7 @@ class StyleEditorWidget(QWidget):
     SPACING_ITEMS = [
         ("多倍行距（倍）", "multiple"),
         ("固定值（磅）", "exact"),
+        ("最小值（磅）", "at_least"),
     ]
 
     def __init__(self, parent=None):

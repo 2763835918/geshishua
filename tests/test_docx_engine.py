@@ -660,6 +660,63 @@ def test_plain_text_equation_detection_and_image_single_spacing(tmp_path: Path):
     assert out.paragraphs[3].style.name.lower() in ("caption", "题注")
 
 
+def test_quick_styles_three_line_white_header_and_inline_eq_at_least(tmp_path: Path):
+    # Arrange
+    from docx.enum.text import WD_LINE_SPACING
+    from docx.shared import RGBColor
+
+    src = tmp_path / "styles_and_eq.docx"
+    dst = tmp_path / "styles_and_eq_out.docx"
+    doc = Document()
+
+    # 普通正文（无公式）
+    doc.add_paragraph("这是不含公式的普通正文段落。")
+    # 含行内公式的正文
+    doc.add_paragraph("这是含行内公式 $E=mc^2$ 的正文段落。")
+
+    # 图片段落
+    p_img = doc.add_paragraph()
+    p_img.add_run().add_picture(_png_bytes(), width=Cm(4))
+    doc.add_paragraph("图1 示例图")
+
+    # 原蓝底白字表头的表格
+    tbl = doc.add_table(rows=2, cols=2)
+    r_hdr = tbl.cell(0, 0).paragraphs[0].add_run("白色表头")
+    r_hdr.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+    tbl.cell(1, 0).text = "数据"
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        body=TextStyleConfig(line_spacing_mode="exact", line_spacing_value=20.0, first_line_indent_chars=2.0),
+        three_line_table=True,
+        fix_equation_baseline=True,
+        skip_cover_and_toc=False,
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    process_docx(src, dst, cfg)
+
+    # Assert
+    out = Document(str(dst))
+    # 1) 无公式正文保持固定值 20pt；含行内公式正文自动转为最小值 20pt
+    assert out.paragraphs[0].paragraph_format.line_spacing_rule == WD_LINE_SPACING.EXACTLY
+    assert out.paragraphs[1].paragraph_format.line_spacing_rule == WD_LINE_SPACING.AT_LEAST
+    assert out.paragraphs[1].paragraph_format.line_spacing == Pt(20.0)
+
+    # 2) 图片/题注/表格文字分别绑定到对应专用样式且含 qFormat 置顶标记
+    assert out.paragraphs[2].style.name == "图片"
+    assert out.paragraphs[2].style._element.find(qn("w:qFormat")) is not None
+    assert out.paragraphs[3].style.name.lower() in ("题注", "caption")
+    assert out.tables[0].cell(0, 0).paragraphs[0].style.name == "表格文字"
+
+    # 3) 三线表原白色表头文字已强制重置为黑色 #000000
+    hdr_color = out.tables[0].cell(0, 0).paragraphs[0].runs[0]._r.find(f".//{qn('w:color')}")
+    assert hdr_color is not None and hdr_color.get(qn("w:val")) == "000000"
+
+
+
 
 
 

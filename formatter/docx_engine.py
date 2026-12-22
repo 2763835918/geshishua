@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from docx import Document
+from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement, parse_xml
@@ -473,6 +474,9 @@ def _apply_paragraph_style(paragraph: Paragraph, style: TextStyleConfig, format_
     if style.line_spacing_mode == "exact":
         pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
         pf.line_spacing = Pt(style.line_spacing_value)
+    elif style.line_spacing_mode == "at_least":
+        pf.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+        pf.line_spacing = Pt(style.line_spacing_value)
     else:
         pf.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
         pf.line_spacing = style.line_spacing_value
@@ -597,9 +601,134 @@ def _extract_chapter_info(para: Paragraph, fallback_idx: int) -> Tuple[str, bool
     return str(max(1, fallback_idx)), False
 
 
-def _set_caption_style(doc: Document, paragraph: Paragraph) -> None:
+def _ensure_quick_style(doc: Document, name: str, candidates: Tuple[str, ...] = (), ui_priority: int = 10):
+    """获取或新建段落样式，并设置 <w:qFormat/> 使其置顶显示在 Word 顶部样式栏。"""
+    st = None
+    for cand in (name, *candidates):
+        try:
+            st = doc.styles[cand]
+            break
+        except KeyError:
+            continue
+    if st is None:
+        st = doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+
+    el = st._element
+    if el.find(qn("w:qFormat")) is None:
+        el.append(OxmlElement("w:qFormat"))
+    unhide = el.find(qn("w:unhideWhenUsed"))
+    if unhide is not None:
+        el.remove(unhide)
+    semi = el.find(qn("w:semiHidden"))
+    if semi is not None:
+        el.remove(semi)
+    prio = el.find(qn("w:uiPriority"))
+    if prio is None:
+        prio = OxmlElement("w:uiPriority")
+        el.append(prio)
+    prio.set(qn("w:val"), str(ui_priority))
+    return st
+
+
+def _sync_style_definition(style_obj, cfg_style: TextStyleConfig) -> None:
+    """将 TextStyleConfig 同步写入 Word 样式定义本身，便于用户在 Word 中右键修改样式联动全篇。"""
+    pf = style_obj.paragraph_format
+    pf.alignment = ALIGN_MAP.get(cfg_style.alignment, WD_ALIGN_PARAGRAPH.LEFT)
+    pf.space_before = Pt(cfg_style.space_before_pt)
+    pf.space_after = Pt(cfg_style.space_after_pt)
+    if cfg_style.line_spacing_mode == "exact":
+        pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+        pf.line_spacing = Pt(cfg_style.line_spacing_value)
+    elif cfg_style.line_spacing_mode == "at_least":
+        pf.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+        pf.line_spacing = Pt(cfg_style.line_spacing_value)
+    else:
+        pf.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+        pf.line_spacing = cfg_style.line_spacing_value
+
+    pPr = style_obj._element.get_or_add_pPr()
+    ind = pPr.find(qn("w:ind"))
+    if ind is None:
+        ind = OxmlElement("w:ind")
+        pPr.append(ind)
+    for attr in ("firstLine", "firstLineChars", "hanging", "hangingChars", "left", "leftChars", "right", "rightChars"):
+        if qn(f"w:{attr}") in ind.attrib:
+            del ind.attrib[qn(f"w:{attr}")]
+    if cfg_style.first_line_indent_chars > 0:
+        ind.set(qn("w:firstLineChars"), str(int(round(cfg_style.first_line_indent_chars * 100))))
+        ind.set(qn("w:firstLine"), str(int(round(cfg_style.first_line_indent_chars * cfg_style.font_size_pt * 20))))
+    else:
+        ind.set(qn("w:firstLine"), "0")
+        ind.set(qn("w:firstLineChars"), "0")
+        ind.set(qn("w:left"), "0")
+
+    rPr = style_obj._element.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+    for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+        if qn(f"w:{attr}") in rFonts.attrib:
+            del rFonts.attrib[qn(f"w:{attr}")]
+    rFonts.set(qn("w:eastAsia"), cfg_style.cn_font)
+    rFonts.set(qn("w:ascii"), cfg_style.en_font)
+    rFonts.set(qn("w:hAnsi"), cfg_style.en_font)
+    rFonts.set(qn("w:cs"), cfg_style.en_font)
+
+    half_pts = str(int(round(cfg_style.font_size_pt * 2)))
+    for tag in ("w:sz", "w:szCs"):
+        el = rPr.find(qn(tag))
+        if el is None:
+            el = OxmlElement(tag)
+            rPr.append(el)
+        el.set(qn("w:val"), half_pts)
+
+
+def _ensure_document_custom_styles(doc: Document, config: FormatConfig):
+    """创建/同步 图片、题注、表格文字 三个置顶 Word 样式。"""
+    fig_style = _ensure_quick_style(doc, "图片", ui_priority=11)
+    _sync_style_definition(
+        fig_style,
+        TextStyleConfig(
+            cn_font=config.caption.cn_font,
+            en_font=config.caption.en_font,
+            font_size_pt=config.caption.font_size_pt,
+            alignment="center",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.0,
+            space_before_pt=6.0,
+            space_after_pt=3.0,
+            first_line_indent_chars=0.0,
+        ),
+    )
+
+    cap_style = _ensure_quick_style(doc, "题注", candidates=("Caption", "caption"), ui_priority=12)
+    _sync_style_definition(cap_style, config.caption)
+
+    tbl_style = _ensure_quick_style(doc, "表格文字", ui_priority=13)
+    _sync_style_definition(tbl_style, config.table_text)
+
+    return fig_style, cap_style, tbl_style
+
+
+def _has_inline_equation(p_el, text: str) -> bool:
+    """判断正文段落是否包含行内公式（OMML、MathType OLE 或行内 $...$ LaTeX）。"""
+    if _has_omml(p_el) or _has_mathtype_ole(p_el):
+        return True
+    if "$" in text:
+        for m in re.finditer(r"\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$", text):
+            inner = m.group(0)[1:-1].strip()
+            if inner and not re.fullmatch(r"\d+(?:,\d{3})*(?:\.\d+)?", inner):
+                return True
+    return False
+
+
+def _set_caption_style(doc: Document, paragraph: Paragraph, cap_style=None) -> None:
     """为图注/表注套用 Word 原生 Caption / 题注样式，使其不再归属正文样式。"""
-    for name in ("Caption", "题注", "caption"):
+    if cap_style is not None:
+        paragraph.style = cap_style
+        return
+    for name in ("题注", "Caption", "caption"):
         try:
             paragraph.style = doc.styles[name]
             return
@@ -754,7 +883,7 @@ def _apply_three_line_table(table: Table) -> None:
     )
     tblPr.append(tbl_borders)
 
-    # 清除所有单元格底纹与局部边框，并给第一行加 0.75pt 下边框
+    # 清除所有单元格底纹与局部边框，重置文字颜色为黑色（防原蓝底白字变白底白字），并给第一行加 0.75pt 下边框
     for r_idx, row in enumerate(table.rows):
         for cell in row.cells:
             tcPr = cell._tc.get_or_add_tcPr()
@@ -771,6 +900,17 @@ def _apply_three_line_table(table: Table) -> None:
                     "</w:tcBorders>"
                 )
                 tcPr.append(tcBorders)
+            # 强制将表内所有文字颜色重置为黑色，避免原深色表头的白色文字在去底纹后不可见
+            for r_el in cell._tc.iter(qn("w:r")):
+                rPr = _get_or_create_rPr(r_el)
+                color_el = rPr.find(qn("w:color"))
+                if color_el is None:
+                    color_el = OxmlElement("w:color")
+                    rPr.append(color_el)
+                for attr in ("themeColor", "themeTint", "themeShade"):
+                    if qn(f"w:{attr}") in color_el.attrib:
+                        del color_el.attrib[qn(f"w:{attr}")]
+                color_el.set(qn("w:val"), "000000")
 
 
 def _get_printable_width_twips(doc: Document) -> int:
@@ -1248,6 +1388,7 @@ def process_docx(
     stats = DocxProcessStats()
     overrides = paragraph_overrides or {}
 
+    fig_style, cap_style, tbl_style = _ensure_document_custom_styles(doc, config)
     printable_width_twips = _get_printable_width_twips(doc)
 
     # 先找出已有最大书签 ID，避免冲突
@@ -1352,6 +1493,7 @@ def process_docx(
             for r_idx, row in enumerate(table.rows):
                 for cell in row.cells:
                     for cp in cell.paragraphs:
+                        cp.style = tbl_style
                         if config.center_tables:
                             _clear_paragraph_indents(cp)
                         if config.format_table_font:
@@ -1370,10 +1512,11 @@ def process_docx(
         para = Paragraph(el, doc._body)
         text = para.text.strip()
 
-        # 1) 图片段落（兼容图片旁有零宽空格/不间断空格；强制单倍行距防固定行距压扁图片）
+        # 1) 图片段落（绑定专用“图片”样式，居中 + 清除缩进 + 单倍行距，防固定行距压扁图片）
         if _has_image(el) and not text.strip("\u200b\ufeff\xa0 "):
             image_p_els.add(el)
             if config.center_figures:
+                para.style = fig_style
                 _clear_paragraph_indents(para)
                 para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
@@ -1420,7 +1563,7 @@ def process_docx(
 
         if m_fig:
             caption_p_els.add(el)
-            _set_caption_style(doc, para)
+            _set_caption_style(doc, para, cap_style)
             if config.auto_number_captions:
                 fig_seq += 1
                 old_num = _normalize_num(m_fig.group(1))
@@ -1450,7 +1593,7 @@ def process_docx(
 
         if m_tbl:
             caption_p_els.add(el)
-            _set_caption_style(doc, para)
+            _set_caption_style(doc, para, cap_style)
             if config.auto_number_captions:
                 tbl_seq += 1
                 old_num = _normalize_num(m_tbl.group(1))
@@ -1528,10 +1671,18 @@ def process_docx(
                 stats.headings_formatted += 1
             continue
 
-        # 5) 普通正文段落
+        # 5) 普通正文段落（若正文设为固定值且本段含行内公式，自动转为最小值防公式上下裁切）
         if text or _has_omml(el) or _has_mathtype_ole(el):
             if config.apply_typography:
-                _apply_paragraph_style(para, config.body, format_runs=True)
+                p_style = config.body
+                if (
+                    config.fix_equation_baseline
+                    and config.body.line_spacing_mode == "exact"
+                    and _has_inline_equation(el, text)
+                ):
+                    p_style = copy.copy(config.body)
+                    p_style.line_spacing_mode = "at_least"
+                _apply_paragraph_style(para, p_style, format_runs=True)
                 stats.body_paragraphs_formatted += 1
 
     # 第二遍：正文交叉引用替换（此时所有图表与公式的 block_idx 和书签都已建好）

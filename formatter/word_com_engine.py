@@ -201,14 +201,18 @@ def process_word_com(
                 for idx in range(1, para_count + 1):
                     _convert_tex_in_paragraph(word_app, wdoc, wdoc.Paragraphs(idx), stats)
 
-                # 若开启基线/行距保护，确保含公式的独立公式段落不被固定行距截断
+                # 若开启基线/行距保护：
+                # 1) 独立公式段落（带制表位）使用单倍行距
+                # 2) 含行内 MathType 公式的正文段落，若行距为固定值(wdLineSpaceExactly=4)，自动改为最小值(wdLineSpaceAtLeast=3)
                 if config.fix_equation_baseline:
                     for idx in range(1, wdoc.Paragraphs.Count + 1):
                         p = wdoc.Paragraphs(idx)
-                        if p.Range.InlineShapes.Count > 0 and "\t" in p.Range.Text:
-                            # 独立公式段落（带制表位）使用单倍行距，防止分数/积分被固定行距裁切
+                        if p.Range.InlineShapes.Count > 0:
                             try:
-                                p.Format.LineSpacingRule = 0  # wdLineSpaceSingle
+                                if "\t" in p.Range.Text:
+                                    p.Format.LineSpacingRule = 0  # wdLineSpaceSingle
+                                elif p.Format.LineSpacingRule == 4:  # wdLineSpaceExactly
+                                    p.Format.LineSpacingRule = 3  # wdLineSpaceAtLeast
                             except Exception:
                                 pass
 
