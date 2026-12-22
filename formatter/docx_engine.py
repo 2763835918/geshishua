@@ -448,6 +448,16 @@ def _apply_run_font(run_el, style: TextStyleConfig) -> None:
             el.set(qn("w:val"), "0")
             rPr.append(el)
 
+    # 默认统一黑色字体，清除主题色（如 Word 默认蓝色标题或网页粘贴的灰色/彩色文字）
+    color_el = rPr.find(qn("w:color"))
+    if color_el is None:
+        color_el = OxmlElement("w:color")
+        rPr.append(color_el)
+    for attr in ("themeColor", "themeTint", "themeShade"):
+        if qn(f"w:{attr}") in color_el.attrib:
+            del color_el.attrib[qn(f"w:{attr}")]
+    color_el.set(qn("w:val"), "000000")
+
 
 def _clear_paragraph_indents(paragraph: Paragraph) -> None:
     """彻底清除段落的首行缩进、悬挂缩进与左右缩进（含字符单位属性）。"""
@@ -682,6 +692,15 @@ def _sync_style_definition(style_obj, cfg_style: TextStyleConfig) -> None:
             el = OxmlElement(tag)
             rPr.append(el)
         el.set(qn("w:val"), half_pts)
+
+    color_el = rPr.find(qn("w:color"))
+    if color_el is None:
+        color_el = OxmlElement("w:color")
+        rPr.append(color_el)
+    for attr in ("themeColor", "themeTint", "themeShade"):
+        if qn(f"w:{attr}") in color_el.attrib:
+            del color_el.attrib[qn(f"w:{attr}")]
+    color_el.set(qn("w:val"), "000000")
 
 
 def _ensure_document_custom_styles(doc: Document, config: FormatConfig):

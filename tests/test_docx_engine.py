@@ -716,6 +716,48 @@ def test_quick_styles_three_line_white_header_and_inline_eq_at_least(tmp_path: P
     assert hdr_color is not None and hdr_color.get(qn("w:val")) == "000000"
 
 
+def test_all_formatted_text_forced_black_while_cover_color_preserved(tmp_path: Path):
+    # Arrange: 封面蓝色保持不动，正文/标题/图注原有彩色全部强制变黑 #000000
+    from docx.shared import RGBColor
+
+    src = tmp_path / "colors.docx"
+    dst = tmp_path / "colors_out.docx"
+    doc = Document()
+
+    p_cov = doc.add_paragraph()
+    rc = p_cov.add_run("蓝色封面标题")
+    rc.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)
+
+    p_h1 = doc.add_paragraph()
+    rh = p_h1.add_run("1. 彩色一级标题")
+    rh.font.color.rgb = RGBColor(0x2F, 0x54, 0x96)
+
+    p_body = doc.add_paragraph()
+    rb = p_body.add_run("红色粘贴正文。")
+    rb.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+
+    p_cap = doc.add_paragraph()
+    rf = p_cap.add_run("图1 灰色图注")
+    rf.font.color.rgb = RGBColor(0x80, 0x80, 0x80)
+    doc.save(str(src))
+
+    # Act
+    process_docx(
+        src, dst, FormatConfig(skip_cover_and_toc=True, convert_to_mathtype=False, update_fields_via_word=False)
+    )
+
+    # Assert
+    out = Document(str(dst))
+    # 封面保留原蓝色
+    cov_c = out.paragraphs[0].runs[0]._r.find(f".//{qn('w:color')}")
+    assert cov_c.get(qn("w:val")) == "1F4E79"
+    # 一级标题、正文、图注全部统一黑色
+    for idx in (1, 2, 3):
+        c = out.paragraphs[idx].runs[0]._r.find(f".//{qn('w:color')}")
+        assert c is not None and c.get(qn("w:val")) == "000000"
+
+
+
 
 
 
