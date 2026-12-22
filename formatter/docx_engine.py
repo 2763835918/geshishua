@@ -791,6 +791,56 @@ def _is_plain_text_equation(text: str) -> Tuple[bool, str, Optional[str]]:
     return True, expr, manual_num
 
 
+def _estimate_latex_visible_len(tex: str) -> int:
+    """估算 LaTeX 公式的可见字符宽度（忽略花括号与空白，命令按 1-2 字符计）。"""
+    s = re.sub(r"\\[A-Za-z]+", "X", tex)
+    s = re.sub(r"[{}\s]", "", s)
+    return len(s)
+
+
+def _wrap_long_latex_two_lines(tex: str, max_visible_chars: int = 58) -> str:
+    """
+    若独立公式过长，在顶层（括号深度为 0）最靠近中部的 + / - 处自动拆为两行
+    MathType 兼容的 \\begin{array}{l} ... \\\\ \\quad ... \\end{array}。
+    """
+    if not tex or r"\\" in tex or r"\begin{" in tex:
+        return tex
+    if _estimate_latex_visible_len(tex) <= max_visible_chars:
+        return tex
+
+    depth = 0
+    eq_pos = -1
+    candidates: List[int] = []
+    n = len(tex)
+    for idx, ch in enumerate(tex):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "=" and eq_pos == -1:
+                eq_pos = idx
+            elif ch in "+-" and idx > max(eq_pos + 1, 0):
+                # 排除紧跟在运算符后的负号
+                prev = tex[:idx].rstrip()
+                if prev and prev[-1] not in "=(+-*/":
+                    candidates.append(idx)
+
+    if not candidates:
+        return tex
+
+    target = n * 0.55
+    valid = [c for c in candidates if n * 0.28 <= c <= n * 0.82]
+    pool = valid if valid else candidates
+    split_idx = min(pool, key=lambda c: abs(c - target))
+
+    part1 = tex[:split_idx].strip()
+    part2 = tex[split_idx:].strip()
+    if not part1 or not part2:
+        return tex
+    return rf"\begin{{array}}{{l}} {part1} \\ \quad {part2} \end{{array}}"
+
+
 def _plain_text_to_latex(expr: str) -> str:
     """将纯文本公式规范化为 MathType 兼容的标准 LaTeX 字符串。"""
     out_chars = []
@@ -1088,6 +1138,8 @@ def _rebuild_display_equation_paragraph(
                     if want_mt:
                         tex = omml_to_latex(om)
                         if tex:
+                            if config.fix_equation_baseline:
+                                tex = _wrap_long_latex_two_lines(tex)
                             formula_nodes.append(_make_text_run(f"${tex}$", config.body))
                             continue
                     formula_nodes.append(copy.deepcopy(om))
@@ -1095,6 +1147,8 @@ def _rebuild_display_equation_paragraph(
                 if want_mt:
                     tex = omml_to_latex(child)
                     if tex:
+                        if config.fix_equation_baseline:
+                            tex = _wrap_long_latex_two_lines(tex)
                         formula_nodes.append(_make_text_run(f"${tex}$", config.body))
                         continue
                 formula_nodes.append(copy.deepcopy(child))
@@ -1106,12 +1160,21 @@ def _rebuild_display_equation_paragraph(
         full_text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
         m_tex = RE_DISPLAY_LATEX.match(full_text)
         tex_str = m_tex.group(1).strip() if m_tex else full_text
+        if config.convert_to_mathtype and config.fix_equation_baseline:
+            if tex_str.startswith("$$") and tex_str.endswith("$$"):
+                inner = _wrap_long_latex_two_lines(tex_str[2:-2].strip())
+                tex_str = f"$${inner}$$"
+            elif tex_str.startswith(r"\[") and tex_str.endswith(r"\]"):
+                inner = _wrap_long_latex_two_lines(tex_str[2:-2].strip())
+                tex_str = rf"\[{inner}\]"
         formula_nodes.append(_make_text_run(tex_str, config.body))
     elif eq_kind == "plain_text":
         full_text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
         _, expr, _ = _is_plain_text_equation(full_text)
         if config.convert_to_mathtype and config.convert_plain_text_equations:
             tex = _plain_text_to_latex(expr or full_text)
+            if config.fix_equation_baseline:
+                tex = _wrap_long_latex_two_lines(tex)
             formula_nodes.append(_make_text_run(f"${tex}$", config.body))
         else:
             formula_nodes.append(_make_text_run(expr or full_text, config.body))

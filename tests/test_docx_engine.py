@@ -646,9 +646,11 @@ def test_plain_text_equation_detection_and_image_single_spacing(tmp_path: Path):
     assert stats.equations_numbered == 1
     assert stats.figures_centered == 1
     out = Document(str(dst))
-    # 纯文本公式被规范为 LaTeX 并带章节右编号 (5-1)
+    # 纯文本公式被规范为 LaTeX（因较长自动拆为两行 array）并带章节右编号 (5-1)
     eq_text = out.paragraphs[1].text
-    assert r"$L_{total}=0.5\cdot L_{BCE}(s,t_{norm})+7.5\cdot L_{CIoU}(b_{pred},b_{gt})+1.5\cdot L_{DFL}(P_{dist},y_{ltrb})$" in eq_text
+    assert r"\begin{array}{l}" in eq_text
+    assert r"L_{total}=0.5\cdot L_{BCE}(s,t_{norm})" in eq_text
+    assert r"\\ \quad +7.5\cdot L_{CIoU}(b_{pred},b_{gt})+1.5\cdot L_{DFL}(P_{dist},y_{ltrb})" in eq_text or r"\\ \quad +1.5\cdot L_{DFL}(P_{dist},y_{ltrb})" in eq_text
     assert "(5-1)" in eq_text
     # 图片段落强制切回单倍行距且居中
     from docx.enum.text import WD_LINE_SPACING
