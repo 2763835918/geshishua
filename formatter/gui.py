@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -30,6 +31,7 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -54,6 +56,7 @@ from .config import (
 )
 from .docx_engine import ParagraphAnalysisItem, analyze_docx_structure
 from .pipeline import FileProcessResult, format_single_file, plan_batch_output_paths
+from .template_reader import extract_styles_from_template
 
 
 APP_QSS = """
@@ -671,7 +674,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._load_preset_list()
-        self._apply_config_to_ui(FormatConfig())
+        self._restore_last_preset()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -684,17 +687,34 @@ class MainWindow(QMainWindow):
         preset_bar = QHBoxLayout()
         preset_bar.addWidget(QLabel("模板预设："))
         self.preset_cb = QComboBox()
-        self.preset_cb.setMinimumWidth(280)
+        self.preset_cb.setMinimumWidth(260)
         self.preset_cb.currentIndexChanged.connect(self._on_preset_selected)
         preset_bar.addWidget(self.preset_cb)
 
-        btn_save_preset = QPushButton("保存当前为预设")
+        btn_update_preset = QPushButton("保存更新")
+        btn_update_preset.setToolTip("直接将当前界面参数覆盖保存到选中的自定义预设")
+        btn_update_preset.clicked.connect(self._update_current_preset)
+        preset_bar.addWidget(btn_update_preset)
+
+        btn_save_preset = QPushButton("另存为预设")
         btn_save_preset.clicked.connect(self._save_custom_preset)
         preset_bar.addWidget(btn_save_preset)
 
-        btn_del_preset = QPushButton("删除自定义预设")
-        btn_del_preset.clicked.connect(self._delete_custom_preset)
-        preset_bar.addWidget(btn_del_preset)
+        btn_manage_preset = QPushButton("管理预设")
+        manage_menu = QMenu(btn_manage_preset)
+        manage_menu.addAction("重命名当前预设…", self._rename_custom_preset)
+        manage_menu.addAction("删除当前预设", self._delete_custom_preset)
+        manage_menu.addSeparator()
+        manage_menu.addAction("导入预设 (.json)…", self._import_preset_json)
+        manage_menu.addAction("导出当前预设 (.json)…", self._export_preset_json)
+        btn_manage_preset.setMenu(manage_menu)
+        preset_bar.addWidget(btn_manage_preset)
+
+        btn_from_tpl = QPushButton("从模板读取格式…")
+        btn_from_tpl.setToolTip("读取 .docx / .dotx 模板中的标题、正文、题注与表格字体段落格式")
+        btn_from_tpl.clicked.connect(self._import_from_word_template)
+        preset_bar.addWidget(btn_from_tpl)
+
         preset_bar.addStretch()
         main_layout.addLayout(preset_bar)
 
@@ -957,6 +977,47 @@ class MainWindow(QMainWindow):
         return w
 
     # --- 预设管理 ---
+    def _state_file(self) -> Path:
+        return self.presets_dir / "_state.json"
+
+    def _save_last_preset_key(self, key: str) -> None:
+        try:
+            self.presets_dir.mkdir(parents=True, exist_ok=True)
+            self._state_file().write_text(
+                json.dumps({"last_preset_key": key}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _load_last_preset_key(self) -> Optional[str]:
+        sf = self._state_file()
+        if not sf.exists():
+            return None
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8"))
+            val = data.get("last_preset_key")
+            return str(val) if val else None
+        except Exception:
+            return None
+
+    def _restore_last_preset(self) -> None:
+        last_key = self._load_last_preset_key()
+        if last_key and last_key in self._presets_cache:
+            idx = self.preset_cb.findData(last_key)
+            if idx >= 0:
+                self.preset_cb.blockSignals(True)
+                self.preset_cb.setCurrentIndex(idx)
+                self.preset_cb.blockSignals(False)
+                self._apply_config_to_ui(self._presets_cache[last_key])
+                return
+        if self.preset_cb.count() > 0:
+            first_key = self.preset_cb.itemData(0)
+            if first_key in self._presets_cache:
+                self._apply_config_to_ui(self._presets_cache[first_key])
+                return
+        self._apply_config_to_ui(FormatConfig())
+
     def _load_preset_list(self) -> None:
         self.preset_cb.blockSignals(True)
         self.preset_cb.clear()
@@ -967,6 +1028,8 @@ class MainWindow(QMainWindow):
             self.preset_cb.addItem(f"[内置] {name}", name)
 
         for p in sorted(self.presets_dir.glob("*.json")):
+            if p.name.startswith("_"):
+                continue
             try:
                 cfg = FormatConfig.load_preset(p)
                 key = f"custom::{p.stem}"
@@ -980,21 +1043,67 @@ class MainWindow(QMainWindow):
         key = self.preset_cb.itemData(idx)
         if key in self._presets_cache:
             self._apply_config_to_ui(self._presets_cache[key])
+            self._save_last_preset_key(str(key))
             self._append_log("info", f"已加载模板预设：{self.preset_cb.currentText()}")
 
+    def _update_current_preset(self) -> None:
+        key = self.preset_cb.currentData()
+        if not key or not str(key).startswith("custom::"):
+            self._save_custom_preset()
+            return
+        stem = str(key).split("custom::", 1)[1]
+        cfg = self._collect_config_from_ui()
+        target = self.presets_dir / f"{stem}.json"
+        cfg.save_preset(target)
+        self._presets_cache[str(key)] = cfg
+        self._save_last_preset_key(str(key))
+        self._append_log("ok", f"已更新自定义预设：{stem}")
+
     def _save_custom_preset(self) -> None:
-        name, ok = QInputDialog.getText(self, "保存预设", "请输入预设名称（例如：某某大学硕士论文）：")
+        name, ok = QInputDialog.getText(self, "另存为预设", "请输入预设名称（例如：某某大学硕士论文）：")
         name = name.strip()
         if not ok or not name:
             return
+        safe_name = name.lstrip("_") or name
         cfg = self._collect_config_from_ui()
-        target = self.presets_dir / f"{name}.json"
+        target = self.presets_dir / f"{safe_name}.json"
         cfg.save_preset(target)
         self._load_preset_list()
-        idx = self.preset_cb.findData(f"custom::{name}")
+        key = f"custom::{safe_name}"
+        idx = self.preset_cb.findData(key)
         if idx >= 0:
+            self.preset_cb.blockSignals(True)
             self.preset_cb.setCurrentIndex(idx)
+            self.preset_cb.blockSignals(False)
+        self._save_last_preset_key(key)
         self._append_log("ok", f"已保存自定义预设：{target.name}")
+
+    def _rename_custom_preset(self) -> None:
+        key = self.preset_cb.currentData()
+        if not key or not str(key).startswith("custom::"):
+            QMessageBox.information(self, "提示", "内置预设不可重命名，请选择一个自定义预设。")
+            return
+        old_stem = str(key).split("custom::", 1)[1]
+        new_name, ok = QInputDialog.getText(self, "重命名预设", "请输入新的预设名称：", text=old_stem)
+        new_name = new_name.strip().lstrip("_")
+        if not ok or not new_name or new_name == old_stem:
+            return
+        old_path = self.presets_dir / f"{old_stem}.json"
+        new_path = self.presets_dir / f"{new_name}.json"
+        if new_path.exists():
+            QMessageBox.warning(self, "重命名失败", f"预设“{new_name}”已存在，请换一个名称。")
+            return
+        if old_path.exists():
+            old_path.rename(new_path)
+        self._load_preset_list()
+        new_key = f"custom::{new_name}"
+        idx = self.preset_cb.findData(new_key)
+        if idx >= 0:
+            self.preset_cb.blockSignals(True)
+            self.preset_cb.setCurrentIndex(idx)
+            self.preset_cb.blockSignals(False)
+        self._save_last_preset_key(new_key)
+        self._append_log("ok", f"已将预设“{old_stem}”重命名为“{new_name}”。")
 
     def _delete_custom_preset(self) -> None:
         key = self.preset_cb.currentData()
@@ -1006,7 +1115,85 @@ class MainWindow(QMainWindow):
         if target.exists():
             target.unlink()
         self._load_preset_list()
+        if self.preset_cb.count() > 0:
+            self._save_last_preset_key(str(self.preset_cb.itemData(0)))
         self._append_log("info", f"已删除自定义预设：{stem}")
+
+    def _import_preset_json(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(self, "导入预设文件", "", "预设文件 (*.json)")
+        if not file_path:
+            return
+        src = Path(file_path)
+        try:
+            cfg = FormatConfig.load_preset(src)
+        except Exception as exc:
+            QMessageBox.critical(self, "导入失败", f"无法解析预设 JSON：{exc}")
+            return
+        stem = src.stem.lstrip("_") or "导入预设"
+        target = self.presets_dir / f"{stem}.json"
+        cfg.save_preset(target)
+        self._load_preset_list()
+        key = f"custom::{stem}"
+        idx = self.preset_cb.findData(key)
+        if idx >= 0:
+            self.preset_cb.setCurrentIndex(idx)
+        self._apply_config_to_ui(cfg)
+        self._save_last_preset_key(key)
+        self._append_log("ok", f"已导入并应用预设：{stem}")
+
+    def _export_preset_json(self) -> None:
+        default_name = "自定义格式预设.json"
+        key = self.preset_cb.currentData()
+        if key and str(key).startswith("custom::"):
+            default_name = f"{str(key).split('custom::', 1)[1]}.json"
+        file_path, _ = QFileDialog.getSaveFileName(self, "导出当前预设", default_name, "预设文件 (*.json)")
+        if not file_path:
+            return
+        cfg = self._collect_config_from_ui()
+        try:
+            cfg.save_preset(Path(file_path))
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", f"保存文件失败：{exc}")
+            return
+        self._append_log("ok", f"已导出当前预设至：{file_path}")
+
+    def apply_styles_from_template_file(self, template_path: Path) -> int:
+        """从 .docx / .dotx 模板提取六类字体段落样式并直接应用到界面，返回成功提取的项数。"""
+        cur_cfg = self._collect_config_from_ui()
+        res = extract_styles_from_template(template_path, base_config=cur_cfg)
+        editor_map = {
+            "heading1": self.h1_editor,
+            "heading2": self.h2_editor,
+            "heading3": self.h3_editor,
+            "body": self.body_editor,
+            "caption": self.caption_editor,
+            "table_text": self.table_text_editor,
+        }
+        for role, st in res.styles.items():
+            if role in editor_map:
+                editor_map[role].load_style(st)
+        for line in res.summary_lines():
+            self._append_log("ok" if line.startswith("已从模板") else "info", line)
+        return len(res.styles)
+
+    def _import_from_word_template(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择参考 Word 模板或已排版文档",
+            "",
+            "Word 文档或模板 (*.docx *.dotx)",
+        )
+        if not file_path:
+            return
+        try:
+            count = self.apply_styles_from_template_file(Path(file_path))
+        except Exception as exc:
+            QMessageBox.critical(self, "读取模板失败", f"无法解析模板文件：{exc}")
+            return
+        if count == 0:
+            self._append_log("warn", "模板中未提取到可用的字体或段落样式，已保持当前界面设置。")
+        else:
+            self._append_log("info", "提示：如需长期复用本次读取的格式，可点击顶部“另存为预设”。")
 
     @staticmethod
     def _parse_keywords(text: str) -> List[str]:

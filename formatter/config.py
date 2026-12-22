@@ -29,11 +29,13 @@ FONT_SIZE_MAP: Dict[str, float] = {
 COMMON_CN_FONTS: List[str] = [
     "宋体",
     "黑体",
-    "楷体",
-    "仿宋",
-    "微软雅黑",
-    "华文中宋",
+    "仿宋_GB2312",
+    "楷体_GB2312",
     "方正小标宋简体",
+    "微软雅黑",
+    "仿宋",
+    "楷体",
+    "华文中宋",
     "等线",
 ]
 
@@ -238,11 +240,136 @@ def get_builtin_presets() -> Dict[str, FormatConfig]:
         body=TextStyleConfig(
             cn_font="宋体",
             en_font="Times New Roman",
-            font_size_pt=12.0,
+            font_size_pt=12.0,  # 小四
             alignment="justify",
             line_spacing_mode="exact",
             line_spacing_value=20.0,
             first_line_indent_chars=2.0,
+        ),
+    )
+    engineering = FormatConfig(
+        numbering_mode="chapter",
+        three_line_table=False,
+        heading1=TextStyleConfig(
+            cn_font="微软雅黑",
+            en_font="Times New Roman",
+            font_size_pt=16.0,  # 三号
+            bold=True,
+            alignment="left",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.5,
+            space_before_pt=12.0,
+            space_after_pt=6.0,
+            first_line_indent_chars=0.0,
+        ),
+        heading2=TextStyleConfig(
+            cn_font="微软雅黑",
+            en_font="Times New Roman",
+            font_size_pt=14.0,  # 四号
+            bold=True,
+            alignment="left",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.5,
+            space_before_pt=6.0,
+            space_after_pt=6.0,
+            first_line_indent_chars=0.0,
+        ),
+        heading3=TextStyleConfig(
+            cn_font="黑体",
+            en_font="Times New Roman",
+            font_size_pt=12.0,  # 小四
+            bold=True,
+            alignment="left",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.5,
+            space_before_pt=4.0,
+            space_after_pt=4.0,
+            first_line_indent_chars=0.0,
+        ),
+        body=TextStyleConfig(
+            cn_font="宋体",
+            en_font="Times New Roman",
+            font_size_pt=12.0,  # 小四
+            alignment="justify",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.5,
+            first_line_indent_chars=2.0,
+        ),
+    )
+    gov_doc = FormatConfig(
+        numbering_mode="continuous",
+        three_line_table=False,
+        heading1=TextStyleConfig(
+            cn_font="黑体",
+            en_font="Times New Roman",
+            font_size_pt=16.0,  # 三号
+            bold=False,
+            alignment="left",
+            line_spacing_mode="exact",
+            line_spacing_value=28.0,
+            space_before_pt=0.0,
+            space_after_pt=0.0,
+            first_line_indent_chars=2.0,
+        ),
+        heading2=TextStyleConfig(
+            cn_font="楷体_GB2312",
+            en_font="Times New Roman",
+            font_size_pt=16.0,  # 三号
+            bold=False,
+            alignment="left",
+            line_spacing_mode="exact",
+            line_spacing_value=28.0,
+            space_before_pt=0.0,
+            space_after_pt=0.0,
+            first_line_indent_chars=2.0,
+        ),
+        heading3=TextStyleConfig(
+            cn_font="仿宋_GB2312",
+            en_font="Times New Roman",
+            font_size_pt=16.0,  # 三号
+            bold=True,
+            alignment="left",
+            line_spacing_mode="exact",
+            line_spacing_value=28.0,
+            space_before_pt=0.0,
+            space_after_pt=0.0,
+            first_line_indent_chars=2.0,
+        ),
+        body=TextStyleConfig(
+            cn_font="仿宋_GB2312",
+            en_font="Times New Roman",
+            font_size_pt=16.0,  # 三号
+            bold=False,
+            alignment="justify",
+            line_spacing_mode="exact",
+            line_spacing_value=28.0,
+            space_before_pt=0.0,
+            space_after_pt=0.0,
+            first_line_indent_chars=2.0,
+        ),
+        caption=TextStyleConfig(
+            cn_font="仿宋_GB2312",
+            en_font="Times New Roman",
+            font_size_pt=12.0,  # 小四
+            bold=False,
+            alignment="center",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.25,
+            space_before_pt=3.0,
+            space_after_pt=3.0,
+            first_line_indent_chars=0.0,
+        ),
+        table_text=TextStyleConfig(
+            cn_font="仿宋_GB2312",
+            en_font="Times New Roman",
+            font_size_pt=12.0,  # 小四
+            bold=False,
+            alignment="center",
+            line_spacing_mode="multiple",
+            line_spacing_value=1.15,
+            space_before_pt=0.0,
+            space_after_pt=0.0,
+            first_line_indent_chars=0.0,
         ),
     )
     report = FormatConfig(
@@ -259,6 +386,8 @@ def get_builtin_presets() -> Dict[str, FormatConfig]:
         ),
     )
     return {
-        "学术论文标准模板（按章编号+三线表）": thesis,
+        "硕博学位论文标准（按章编号+三线表）": thesis,
+        "工程/算法设计报告（微软雅黑标题+按章编号）": engineering,
+        "公文/规范报告 GB/T 9704（黑体/楷体/仿宋_GB2312）": gov_doc,
         "通用报告模板（通篇连续编号）": report,
     }

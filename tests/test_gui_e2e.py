@@ -121,6 +121,66 @@ def test_gui_preset_save_load_and_delete(qt_app, tmp_path: Path):
     win.close()
 
 
+def test_gui_preset_update_remember_and_template_import(qt_app, tmp_path: Path):
+    # Arrange: 自定义预设更新 + 重启记忆
+    win = MainWindow()
+    win.presets_dir = tmp_path
+    win._load_preset_list()
+
+    preset_file = tmp_path / "课题组模板.json"
+    FormatConfig(output_suffix="_v1").save_preset(preset_file)
+    win._load_preset_list()
+    idx = win.preset_cb.findData("custom::课题组模板")
+    assert idx >= 0
+    win.preset_cb.setCurrentIndex(idx)
+    win._on_preset_selected(idx)
+
+    # 修改并覆盖更新当前预设
+    win.suffix_edit.setText("_v2")
+    win._update_current_preset()
+    assert FormatConfig.load_preset(preset_file).output_suffix == "_v2"
+    # _state.json 不应出现在预设下拉框中
+    assert win.preset_cb.findData("custom::_state") == -1
+    assert win._load_last_preset_key() == "custom::课题组模板"
+
+    # 模拟下次启动恢复上次预设
+    win2 = MainWindow()
+    win2.presets_dir = tmp_path
+    win2._load_preset_list()
+    win2._restore_last_preset()
+    assert win2.preset_cb.currentData() == "custom::课题组模板"
+    assert win2._collect_config_from_ui().output_suffix == "_v2"
+
+    # 测试从 Word 模板读取格式：仅覆盖字体段落，不改动编号与三线表等开关
+    win2.three_line_chk.setChecked(True)
+    win2.num_mode_cb.setCurrentIndex(win2.num_mode_cb.findData("chapter"))
+    win2.conv_mt_chk.setChecked(False)
+
+    tpl = tmp_path / "ref_tpl.docx"
+    doc = Document()
+    p_h1 = doc.add_paragraph(style="Heading 1")
+    r_h1 = p_h1.add_run("1 引言")
+    r_h1.font.size = Pt(18)
+    r_h1.bold = True
+    p_body = doc.add_paragraph()
+    r_b = p_body.add_run("这是用于测试界面导入的正文内容。" * 2)
+    r_b.font.size = Pt(14)
+    doc.save(str(tpl))
+
+    extracted_cnt = win2.apply_styles_from_template_file(tpl)
+    dumped = win2._collect_config_from_ui()
+    assert extracted_cnt >= 2
+    assert dumped.heading1.font_size_pt == 18.0
+    assert dumped.body.font_size_pt == 14.0
+    # 开关保持不变
+    assert dumped.three_line_table is True
+    assert dumped.numbering_mode == "chapter"
+    assert dumped.convert_to_mathtype is False
+
+    win.close()
+    win2.close()
+
+
 def test_gui_file_list_add_dedup_remove_and_clear(qt_app, tmp_path: Path):
     # Arrange
     win = MainWindow()

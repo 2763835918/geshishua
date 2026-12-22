@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from formatter.config import FormatConfig, TextStyleConfig, get_builtin_presets
+from formatter.config import COMMON_CN_FONTS, FormatConfig, TextStyleConfig, get_builtin_presets
 
 
 def test_format_config_roundtrip():
@@ -84,7 +84,7 @@ def test_builtin_presets_valid():
     presets = get_builtin_presets()
 
     # Assert
-    assert len(presets) >= 2
+    assert len(presets) >= 4
     modes = {cfg.numbering_mode for cfg in presets.values()}
     assert "chapter" in modes
     assert "continuous" in modes
@@ -92,3 +92,15 @@ def test_builtin_presets_valid():
         assert isinstance(cfg, FormatConfig)
         assert cfg.body.cn_font
         assert cfg.body.en_font
+
+    # 验证 GB2312 字体与方正小标宋均在常用字体列表中
+    assert "仿宋_GB2312" in COMMON_CN_FONTS
+    assert "楷体_GB2312" in COMMON_CN_FONTS
+    assert "方正小标宋简体" in COMMON_CN_FONTS
+
+    gov_presets = [cfg for name, cfg in presets.items() if "GB/T 9704" in name]
+    assert len(gov_presets) == 1
+    assert gov_presets[0].body.cn_font == "仿宋_GB2312"
+    assert gov_presets[0].heading2.cn_font == "楷体_GB2312"
+    assert gov_presets[0].body.line_spacing_mode == "exact"
+    assert gov_presets[0].body.line_spacing_value == 28.0
