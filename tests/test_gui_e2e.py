@@ -181,3 +181,42 @@ def test_gui_preview_dialog_filter_override_and_set_body_start(qt_app, tmp_path:
     assert dlg.overrides == {}
     dlg.close()
 
+
+def test_gui_preview_manual_add_heading_and_custom_rules(qt_app, tmp_path: Path):
+    # Arrange
+    src = tmp_path / "manual_add.docx"
+    doc = Document()
+    doc.add_paragraph("1. 第一章")
+    doc.add_paragraph("未识别的特殊小节")
+    doc.add_paragraph("普通正文句子。")
+    doc.save(str(src))
+
+    cfg = FormatConfig(detect_headings_by_visual=False)
+    dlg = PreviewDialog(src, cfg)
+
+    # Act: 手动输入关键词添加二级标题并勾选加入规则库
+    cnt = dlg.add_heading_by_keyword("特殊小节", "h2", match_mode="contains", save_to_rules=True)
+
+    # Assert
+    assert cnt == 1
+    assert dlg.overrides[1] == "h2"
+    assert dlg.added_custom_keywords == [(2, "特殊小节")]
+    dlg.close()
+
+    # 验证主界面自定义规则往返
+    win = MainWindow()
+    custom_cfg = FormatConfig(
+        detect_headings_by_numpr=False,
+        custom_h1_keywords=["绪论", "参考文献"],
+        custom_h2_keywords=["（1）"],
+        custom_heading_regex=r"2:^（\d+）",
+    )
+    win._apply_config_to_ui(custom_cfg)
+    dumped = win._collect_config_from_ui()
+    assert dumped.detect_headings_by_numpr is False
+    assert dumped.custom_h1_keywords == ["绪论", "参考文献"]
+    assert dumped.custom_h2_keywords == ["（1）"]
+    assert dumped.custom_heading_regex == r"2:^（\d+）"
+    win.close()
+
+

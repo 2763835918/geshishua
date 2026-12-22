@@ -331,6 +331,49 @@ class StyleEditorWidget(QWidget):
         )
 
 
+class AddHeadingDialog(QDialog):
+    """手动输入标题文字/关键词，快速匹配文档段落并设为指定标题层级。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("手动添加标题")
+        self.resize(440, 210)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.kw_edit = QLineEdit()
+        self.kw_edit.setPlaceholderText("输入或粘贴漏掉的标题文字/前缀，如：实验结果分析 或 （1）")
+        form.addRow("标题文字/关键词：", self.kw_edit)
+
+        self.match_cb = QComboBox()
+        self.match_cb.addItem("包含该文字（推荐）", "contains")
+        self.match_cb.addItem("以该文字开头（适合编号前缀）", "startswith")
+        self.match_cb.addItem("精确完全匹配", "exact")
+        form.addRow("匹配方式：", self.match_cb)
+
+        self.level_cb = QComboBox()
+        self.level_cb.addItem("一级标题", "h1")
+        self.level_cb.addItem("二级标题", "h2")
+        self.level_cb.addItem("三级标题", "h3")
+        form.addRow("设为层级：", self.level_cb)
+
+        lay.addLayout(form)
+        self.save_rule_chk = QCheckBox("顺便加入自定义标题规则库（方便后续文档自动识别）")
+        self.save_rule_chk.setChecked(True)
+        lay.addWidget(self.save_rule_chk)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("匹配并添加")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.clicked.connect(self.accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+
+
 class PreviewDialog(QDialog):
     """刷前识别预览与手动微调弹窗：支持修改各段标题层级、调整封面跳过起点与关键词筛选。"""
 
@@ -360,6 +403,7 @@ class PreviewDialog(QDialog):
         self.docx_path = docx_path
         self.config = config
         self.overrides: Dict[int, str] = dict(existing_overrides or {})
+        self.added_custom_keywords: List[tuple] = []  # [(level_int, keyword), ...]
         self.run_immediately: bool = False
         self.items: List[ParagraphAnalysisItem] = analyze_docx_structure(
             docx_path, config, paragraph_overrides=self.overrides
@@ -383,6 +427,10 @@ class PreviewDialog(QDialog):
         self.search_edit.setPlaceholderText("搜索段落文本…")
         self.search_edit.textChanged.connect(self._populate_table)
         top.addWidget(self.search_edit, stretch=1)
+
+        btn_add_heading = QPushButton("+ 手动添加标题")
+        btn_add_heading.clicked.connect(self._open_add_heading_dialog)
+        top.addWidget(btn_add_heading)
 
         btn_set_start = QPushButton("将选中行设为正文起点（之前全部跳过）")
         btn_set_start.clicked.connect(self._set_selected_as_body_start)
@@ -488,6 +536,52 @@ class PreviewDialog(QDialog):
         self.status_lbl.setText(
             f"全文共 {len(self.items)} 段，当前显示 {self.table.rowCount()} 段，已手动微调 {len(self.overrides)} 处"
         )
+
+    def add_heading_by_keyword(
+        self, keyword: str, role: str, match_mode: str = "contains", save_to_rules: bool = False
+    ) -> int:
+        """按用户输入文字/关键词批量匹配文档段落并设为指定标题层级，返回命中段数。"""
+        kw = keyword.strip()
+        if not kw:
+            return 0
+        kw_low = kw.lower()
+        matched = 0
+        for it in self.items:
+            if not it.editable:
+                continue
+            txt_low = it.text.strip().lower()
+            hit = (
+                (match_mode == "exact" and txt_low == kw_low)
+                or (match_mode == "startswith" and txt_low.startswith(kw_low))
+                or (match_mode == "contains" and kw_low in txt_low)
+            )
+            if hit:
+                self.overrides[it.para_idx] = role
+                matched += 1
+        if save_to_rules and role in ("h1", "h2", "h3"):
+            self.added_custom_keywords.append((int(role[1]), kw))
+        if matched > 0:
+            self.items = analyze_docx_structure(self.docx_path, self.config, paragraph_overrides=self.overrides)
+            self._populate_table()
+        return matched
+
+    def _open_add_heading_dialog(self) -> None:
+        dlg = AddHeadingDialog(self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        kw = dlg.kw_edit.text().strip()
+        if not kw:
+            return
+        role = dlg.level_cb.currentData()
+        mode = dlg.match_cb.currentData()
+        save_rule = dlg.save_rule_chk.isChecked()
+        cnt = self.add_heading_by_keyword(kw, role, match_mode=mode, save_to_rules=save_rule)
+        if cnt == 0:
+            QMessageBox.information(self, "未匹配到段落", f"文档中未找到匹配“{kw}”的段落，可切换“显示全部段落”查看原文。")
+        else:
+            self.status_lbl.setText(
+                f"已匹配并添加 {cnt} 处标题（全文共 {len(self.items)} 段，已手动微调 {len(self.overrides)} 处）"
+            )
 
     def _set_selected_as_body_start(self) -> None:
         row = self.table.currentRow()
@@ -696,8 +790,13 @@ class MainWindow(QMainWindow):
         top_row.addStretch()
         lay.addLayout(top_row)
 
-        self.detect_visual_chk = QCheckBox("视觉特征识别无编号标题（自动识别大字号 / 整行加粗短行）")
-        lay.addWidget(self.detect_visual_chk)
+        detect_row = QHBoxLayout()
+        self.detect_visual_chk = QCheckBox("视觉特征识别无编号标题（大字号 / 整行加粗短行）")
+        self.detect_numpr_chk = QCheckBox("识别 Word 自动编号/多级列表短行（numPr）")
+        detect_row.addWidget(self.detect_visual_chk)
+        detect_row.addWidget(self.detect_numpr_chk)
+        detect_row.addStretch()
+        lay.addLayout(detect_row)
 
         self.skip_cover_toc_chk = QCheckBox(
             "保护封面与目录：自动跳过目录及首个正文一级标题前的封面内容（不修改其字体、表格与图片格式）"
@@ -716,7 +815,33 @@ class MainWindow(QMainWindow):
         self.style_subtabs.addTab(self.h3_editor, "三级标题")
         self.style_subtabs.addTab(self.body_editor, "正文")
         self.style_subtabs.addTab(self.caption_editor, "图表题注")
+        self.style_subtabs.addTab(self._build_custom_heading_rules_tab(), "自定义标题规则")
         lay.addWidget(self.style_subtabs)
+        return w
+
+    def _build_custom_heading_rules_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setVerticalSpacing(10)
+
+        self.custom_h1_edit = QLineEdit()
+        self.custom_h1_edit.setPlaceholderText("逗号分隔，如：摘要, 引言, 结论, 参考文献, 致谢")
+        form.addRow("一级标题关键词/前缀：", self.custom_h1_edit)
+
+        self.custom_h2_edit = QLineEdit()
+        self.custom_h2_edit.setPlaceholderText("逗号分隔，如：第1节, （1）, 1）")
+        form.addRow("二级标题关键词/前缀：", self.custom_h2_edit)
+
+        self.custom_h3_edit = QLineEdit()
+        self.custom_h3_edit.setPlaceholderText("逗号分隔，如：①, (a)")
+        form.addRow("三级标题关键词/前缀：", self.custom_h3_edit)
+
+        self.custom_regex_edit = QTextEdit()
+        self.custom_regex_edit.setMaximumHeight(90)
+        self.custom_regex_edit.setPlaceholderText(
+            "可选高级正则（每行一条），格式为“级别:正则”，例如：\n2:^（\\d+）\\s*\\S+\n3:^\\d+）\\s*\\S+"
+        )
+        form.addRow("自定义正则（可选）：", self.custom_regex_edit)
         return w
 
     def _build_fig_tbl_tab(self) -> QWidget:
@@ -876,12 +1001,22 @@ class MainWindow(QMainWindow):
         self._load_preset_list()
         self._append_log("info", f"已删除自定义预设：{stem}")
 
+    @staticmethod
+    def _parse_keywords(text: str) -> List[str]:
+        parts = [p.strip() for p in text.replace("，", ",").replace("；", ",").replace(";", ",").split(",")]
+        return [p for p in parts if p]
+
     # --- UI <-> Config 双向绑定 ---
     def _apply_config_to_ui(self, cfg: FormatConfig) -> None:
         self.skip_cover_toc_chk.setChecked(cfg.skip_cover_and_toc)
         self.apply_typo_chk.setChecked(cfg.apply_typography)
         self.detect_heading_chk.setChecked(cfg.detect_headings_by_regex)
         self.detect_visual_chk.setChecked(cfg.detect_headings_by_visual)
+        self.detect_numpr_chk.setChecked(cfg.detect_headings_by_numpr)
+        self.custom_h1_edit.setText(", ".join(cfg.custom_h1_keywords))
+        self.custom_h2_edit.setText(", ".join(cfg.custom_h2_keywords))
+        self.custom_h3_edit.setText(", ".join(cfg.custom_h3_keywords))
+        self.custom_regex_edit.setPlainText(cfg.custom_heading_regex)
         self.h1_editor.load_style(cfg.heading1)
         self.h2_editor.load_style(cfg.heading2)
         self.h3_editor.load_style(cfg.heading3)
@@ -932,6 +1067,11 @@ class MainWindow(QMainWindow):
             skip_cover_and_toc=self.skip_cover_toc_chk.isChecked(),
             detect_headings_by_regex=self.detect_heading_chk.isChecked(),
             detect_headings_by_visual=self.detect_visual_chk.isChecked(),
+            detect_headings_by_numpr=self.detect_numpr_chk.isChecked(),
+            custom_h1_keywords=self._parse_keywords(self.custom_h1_edit.text()),
+            custom_h2_keywords=self._parse_keywords(self.custom_h2_edit.text()),
+            custom_h3_keywords=self._parse_keywords(self.custom_h3_edit.text()),
+            custom_heading_regex=self.custom_regex_edit.toPlainText().strip(),
             apply_typography=self.apply_typo_chk.isChecked(),
             heading1=self.h1_editor.dump_style(),
             heading2=self.h2_editor.dump_style(),
@@ -1026,6 +1166,16 @@ class MainWindow(QMainWindow):
             return
 
         if dlg.exec_() == QDialog.Accepted:
+            # 将弹窗中勾选“加入自定义规则库”的新关键词合并回主界面
+            if dlg.added_custom_keywords:
+                edits = {1: self.custom_h1_edit, 2: self.custom_h2_edit, 3: self.custom_h3_edit}
+                for lvl, kw in dlg.added_custom_keywords:
+                    cur = self._parse_keywords(edits[lvl].text())
+                    if kw not in cur:
+                        cur.append(kw)
+                        edits[lvl].setText(", ".join(cur))
+                self._append_log("info", f"已将 {len(dlg.added_custom_keywords)} 条自定义标题词加入规则库。")
+
             if dlg.overrides:
                 self.file_overrides[file_key] = dict(dlg.overrides)
                 self._append_log("info", f"已为 {docx_path.name} 保存 {len(dlg.overrides)} 处手动段落分类微调。")

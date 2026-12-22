@@ -535,4 +535,81 @@ def test_paragraph_overrides_promote_demote_and_override_cover(tmp_path: Path):
     assert out.paragraphs[3].alignment == WD_ALIGN_PARAGRAPH.RIGHT
 
 
+def test_en_dash_and_fullwidth_dash_captions_and_refs(tmp_path: Path):
+    # Arrange: 题注含 en-dash(–) 和全角连字符(－)，正文用普通 ASCII(-) 引用
+    src = tmp_path / "dash.docx"
+    dst = tmp_path / "dash_out.docx"
+    doc = Document()
+    doc.add_paragraph("实验配置见表5-4，混淆矩阵如图7-2所示。")
+    doc.add_paragraph("表 5－4 运算配置")
+    doc.add_paragraph("图 7–2 混淆矩阵")
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        cross_ref_mode="exact_ref",
+        skip_cover_and_toc=False,
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    stats = process_docx(src, dst, cfg)
+
+    # Assert
+    assert stats.warnings == []
+    assert stats.fig_captions_numbered == 1
+    assert stats.tbl_captions_numbered == 1
+    assert stats.cross_refs_replaced == 2
+
+
+def test_numpr_multilevel_list_and_custom_heading_rules(tmp_path: Path):
+    # Arrange
+    src = tmp_path / "numpr_custom.docx"
+    dst = tmp_path / "numpr_custom_out.docx"
+    doc = Document()
+
+    # Word 自动编号 L1 (ilvl=0) 与 L2 (ilvl=1)
+    p1 = doc.add_paragraph("系统总体设计")
+    p1._p.get_or_add_pPr().append(
+        parse_xml(
+            '<w:numPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        )
+    )
+    p2 = doc.add_paragraph("核心模块划分")
+    p2._p.get_or_add_pPr().append(
+        parse_xml(
+            '<w:numPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr>'
+        )
+    )
+    # 自定义正则匹配二级标题
+    doc.add_paragraph("（1）数据集说明")
+    # 内置无编号学术一级标题词
+    doc.add_paragraph("参考文献")
+    doc.add_paragraph("致谢")
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        detect_headings_by_numpr=True,
+        detect_headings_by_visual=False,
+        custom_heading_regex=r"2:^（\d+）\s*\S+",
+        skip_cover_and_toc=False,
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    analysis = analyze_docx_structure(src, cfg)
+    stats = process_docx(src, dst, cfg)
+
+    # Assert
+    assert [it.role for it in analysis] == ["h1", "h2", "h2", "h1", "h1"]
+    assert "Word自动编号" in analysis[0].reason
+    assert analysis[2].reason == "自定义正则"
+    assert "自定义词" in analysis[3].reason
+    assert stats.headings_promoted == 5
+
+
+
 

@@ -74,6 +74,14 @@ class FormatConfig:
     # --- 标题识别 ---
     detect_headings_by_regex: bool = True  # 按编号规则（1. / 1.1 / 第一章）提升为标题样式
     detect_headings_by_visual: bool = True  # 按视觉特征（大字号/整行加粗短行）识别无编号标题
+    detect_headings_by_numpr: bool = True  # 识别 Word 自动编号/多级列表短行（numPr）
+    # 自定义标题关键词/前缀（精确匹配或开头匹配，逗号/分号/换行分隔，随预设保存）
+    custom_h1_keywords: List[str] = field(
+        default_factory=lambda: ["摘要", "Abstract", "引言", "绪论", "结论", "总结", "参考文献", "致谢", "附录"]
+    )
+    custom_h2_keywords: List[str] = field(default_factory=list)
+    custom_h3_keywords: List[str] = field(default_factory=list)
+    custom_heading_regex: str = ""  # 可选自定义正则（每行一条，格式如 "2:^（\\d+）" 表示二级标题）
 
     # --- 各级标题与正文 ---
     apply_typography: bool = True

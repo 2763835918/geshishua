@@ -84,19 +84,23 @@ RE_H3_PATTERNS = [
     re.compile(r"^\d+\.\d+\.\d+\.?\s*\S+"),
 ]
 
-# 题注正则：以 图/表 开头，后接编号（如 图1、图 1-1、表2.1），允许有空格与题注正文
-RE_FIG_CAPTION = re.compile(r"^图\s*([0-9]+(?:[-—.][0-9]+)?)\s*(.*)$")
-RE_TBL_CAPTION = re.compile(r"^表\s*([0-9]+(?:[-—.][0-9]+)?)\s*(.*)$")
+# 兼容常见连字符/长短横线（ASCII -、en-dash –、em-dash —、数学减号 −、全角 －）及小数点
+DASH_CHARS = r"\-\u2010-\u2015\u2212\uff0d."
+RE_DASH_NORM = re.compile(r"[\u2010-\u2015\u2212\uff0d.]")
+
+# 题注正则：以 图/表 开头，后接编号（如 图1、图 1-1、表2.1、图7–2），允许有空格与题注正文
+RE_FIG_CAPTION = re.compile(rf"^图\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*(.*)$")
+RE_TBL_CAPTION = re.compile(rf"^表\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*(.*)$")
 
 # 独立 LaTeX 公式段落正则：$$...$$ 或 \[...\]，末尾可带手打编号 (1) / （1-1） / [1]
 RE_DISPLAY_LATEX = re.compile(
-    r"^\s*(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])\s*(?:[（(\[]\s*([0-9]+(?:[-—.][0-9]+)?)\s*[）)\]])?\s*$"
+    rf"^\s*(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])\s*(?:[（(\[]\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*[）)\]])?\s*$"
 )
-RE_MANUAL_EQ_NUM = re.compile(r"^\s*[（(\[]\s*([0-9]+(?:[-—.][0-9]+)?)\s*[）)\]]\s*$")
+RE_MANUAL_EQ_NUM = re.compile(rf"^\s*[（(\[]\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*[）)\]]\s*$")
 
 # 正文交叉引用正则
-RE_FIG_TBL_REF = re.compile(r"(如|见)?(图|表)\s*([0-9]+(?:[-—.][0-9]+)?)")
-RE_EQ_REF = re.compile(r"(公式|式)\s*([（(])\s*([0-9]+(?:[-—.][0-9]+)?)\s*([）)])")
+RE_FIG_TBL_REF = re.compile(rf"(如|见)?(图|表)\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)")
+RE_EQ_REF = re.compile(rf"(公式|式)\s*([（(])\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*([）)])")
 
 
 # 目录标题正则（如“目录”“目 录”“Contents”）
@@ -288,6 +292,14 @@ def _find_body_start_index(
             h_level = _get_heading_level_from_style(para)
             if h_level is None and config.detect_headings_by_regex:
                 h_level = _detect_heading_level_by_text(para.text.strip())
+            if h_level is None:
+                c_hit = _detect_heading_by_custom_rules(para.text.strip(), config)
+                if c_hit is not None:
+                    h_level = c_hit[0]
+            if h_level is None:
+                n_hit = _detect_heading_by_numpr(para, config)
+                if n_hit is not None:
+                    h_level = n_hit[0]
             if h_level == 1:
                 first_explicit_h1 = idx
                 break
@@ -302,8 +314,78 @@ def _find_body_start_index(
     return after_last_toc
 
 
+def _detect_heading_by_custom_rules(text: str, config: FormatConfig) -> Optional[Tuple[int, str]]:
+    """按用户自定义关键词/前缀及自定义正则识别标题。"""
+    t = text.strip()
+    if not t or len(t) > 60:
+        return None
+    if t[-1] in "。！？；，,.;!?":
+        return None
+    if re.search(r"(?:\.{3,}|…{2,}|·{3,}|\t)\s*\d+\s*$", t):
+        return None
+
+    # 1) 自定义关键词/前缀（精确匹配或作为前缀匹配）
+    for level, kw_list in (
+        (1, config.custom_h1_keywords),
+        (2, config.custom_h2_keywords),
+        (3, config.custom_h3_keywords),
+    ):
+        for kw in kw_list:
+            k = kw.strip()
+            if not k:
+                continue
+            if t.lower() == k.lower() or (len(k) >= 2 and t.lower().startswith(k.lower())):
+                return level, f"自定义词({k})"
+
+    # 2) 自定义正则（每行一条，支持 "1:^正则" / "2:^正则" / "3:^正则"，无前缀默认二级）
+    if config.custom_heading_regex.strip():
+        for raw_line in config.custom_heading_regex.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            lvl = 2
+            pat_str = line
+            if len(line) > 2 and line[0] in ("1", "2", "3") and line[1] in (":", "："):
+                lvl = int(line[0])
+                pat_str = line[2:].strip()
+            try:
+                if pat_str and re.search(pat_str, t):
+                    return lvl, "自定义正则"
+            except re.error:
+                continue
+    return None
+
+
+def _detect_heading_by_numpr(para: Paragraph, config: FormatConfig) -> Optional[Tuple[int, str]]:
+    """识别使用 Word 自动编号/多级列表（<w:numPr>）的短行标题。"""
+    if not config.detect_headings_by_numpr:
+        return None
+    t = para.text.strip()
+    if not t or len(t) > 45:
+        return None
+    if t[-1] in "。！？；，,.;!?：:":
+        return None
+    if RE_FIG_CAPTION.match(t) or RE_TBL_CAPTION.match(t) or _is_toc_paragraph(para):
+        return None
+    pPr = para._p.find(qn("w:pPr"))
+    if pPr is None:
+        return None
+    numPr = pPr.find(qn("w:numPr"))
+    if numPr is None:
+        return None
+    ilvl_el = numPr.find(qn("w:ilvl"))
+    ilvl = 0
+    if ilvl_el is not None and ilvl_el.get(qn("w:val")) is not None:
+        try:
+            ilvl = int(ilvl_el.get(qn("w:val")))
+        except ValueError:
+            ilvl = 0
+    level = min(3, max(1, ilvl + 1))
+    return level, f"Word自动编号(L{level})"
+
+
 def _normalize_num(num: str) -> str:
-    return num.replace("—", "-").replace(".", "-").strip()
+    return RE_DASH_NORM.sub("-", num).strip()
 
 
 def _get_or_create_rPr(run_el):
@@ -999,9 +1081,13 @@ def analyze_docx_structure(
         h_level = _get_heading_level_from_style(para)
         if h_level is not None:
             items.append(ParagraphAnalysisItem(para_idx, f"h{h_level}", "已有标题样式", preview, editable=True))
+        elif (c_hit := _detect_heading_by_custom_rules(text, config)) is not None:
+            items.append(ParagraphAnalysisItem(para_idx, f"h{c_hit[0]}", c_hit[1], preview, editable=True))
         elif config.detect_headings_by_regex and text and _detect_heading_level_by_text(text) is not None:
             lv = _detect_heading_level_by_text(text)
             items.append(ParagraphAnalysisItem(para_idx, f"h{lv}", "编号规则", preview, editable=True))
+        elif (n_hit := _detect_heading_by_numpr(para, config)) is not None:
+            items.append(ParagraphAnalysisItem(para_idx, f"h{n_hit[0]}", n_hit[1], preview, editable=True))
         elif el in visual_map:
             lv, v_reason = visual_map[el]
             items.append(ParagraphAnalysisItem(para_idx, f"h{lv}", v_reason, preview, editable=True))
@@ -1219,7 +1305,7 @@ def process_docx(
                 _apply_paragraph_style(para, config.caption, format_runs=True)
             continue
 
-        # 4) 标题识别与格式化（优先级：手动覆写 > 已有标题样式 > 编号规则 > 视觉特征）
+        # 4) 标题识别与格式化（优先级：手动覆写 > 已有标题样式 > 自定义规则 > 编号规则 > Word自动编号 > 视觉特征）
         ov_role = el_override_role.get(el)
         if ov_role == "body":
             h_level = None
@@ -1230,11 +1316,23 @@ def process_docx(
                 stats.headings_promoted += 1
         else:
             h_level = _get_heading_level_from_style(para)
+            if h_level is None and text:
+                c_hit = _detect_heading_by_custom_rules(text, config)
+                if c_hit is not None:
+                    _set_heading_style(doc, para, c_hit[0])
+                    h_level = c_hit[0]
+                    stats.headings_promoted += 1
             if h_level is None and config.detect_headings_by_regex and text:
                 detected = _detect_heading_level_by_text(text)
                 if detected is not None:
                     _set_heading_style(doc, para, detected)
                     h_level = detected
+                    stats.headings_promoted += 1
+            if h_level is None:
+                n_hit = _detect_heading_by_numpr(para, config)
+                if n_hit is not None:
+                    _set_heading_style(doc, para, n_hit[0])
+                    h_level = n_hit[0]
                     stats.headings_promoted += 1
             if h_level is None and el in visual_map:
                 detected = visual_map[el][0]
