@@ -486,6 +486,11 @@ class MainWindow(QMainWindow):
         top_row.addStretch()
         lay.addLayout(top_row)
 
+        self.skip_cover_toc_chk = QCheckBox(
+            "保护封面与目录：自动跳过目录及首个正文一级标题前的封面内容（不修改其字体、表格与图片格式）"
+        )
+        lay.addWidget(self.skip_cover_toc_chk)
+
         self.style_subtabs = QTabWidget()
         self.h1_editor = StyleEditorWidget()
         self.h2_editor = StyleEditorWidget()
@@ -660,6 +665,7 @@ class MainWindow(QMainWindow):
 
     # --- UI <-> Config 双向绑定 ---
     def _apply_config_to_ui(self, cfg: FormatConfig) -> None:
+        self.skip_cover_toc_chk.setChecked(cfg.skip_cover_and_toc)
         self.apply_typo_chk.setChecked(cfg.apply_typography)
         self.detect_heading_chk.setChecked(cfg.detect_headings_by_regex)
         self.h1_editor.load_style(cfg.heading1)
@@ -709,6 +715,7 @@ class MainWindow(QMainWindow):
             xref_mode = "exact_ref"
 
         return FormatConfig(
+            skip_cover_and_toc=self.skip_cover_toc_chk.isChecked(),
             detect_headings_by_regex=self.detect_heading_chk.isChecked(),
             apply_typography=self.apply_typo_chk.isChecked(),
             heading1=self.h1_editor.dump_style(),

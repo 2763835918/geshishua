@@ -45,6 +45,7 @@ class AnchorItem:
 
 @dataclass
 class DocxProcessStats:
+    front_blocks_skipped: int = 0
     headings_formatted: int = 0
     headings_promoted: int = 0
     body_paragraphs_formatted: int = 0
@@ -87,6 +88,57 @@ RE_MANUAL_EQ_NUM = re.compile(r"^\s*[（(\[]\s*([0-9]+(?:[-—.][0-9]+)?)\s*[）
 # 正文交叉引用正则
 RE_FIG_TBL_REF = re.compile(r"(如|见)?(图|表)\s*([0-9]+(?:[-—.][0-9]+)?)")
 RE_EQ_REF = re.compile(r"(公式|式)\s*([（(])\s*([0-9]+(?:[-—.][0-9]+)?)\s*([）)])")
+
+
+# 目录标题正则（如“目录”“目 录”“Contents”）
+RE_TOC_TITLE = re.compile(r"^(?:目\s*录|contents|table\s+of\s+contents)$", re.IGNORECASE)
+
+
+def _is_toc_paragraph(para: Paragraph) -> bool:
+    """判断段落是否属于 Word 目录（TOC 样式、TOC 域或“目录”标题）。"""
+    style_name = (para.style.name or "").strip().lower()
+    if style_name.startswith("toc") or style_name.startswith("目录"):
+        return True
+    for instr in para._p.iter(qn("w:instrText")):
+        if instr.text and instr.text.strip().upper().startswith("TOC"):
+            return True
+    text = para.text.strip()
+    if text and RE_TOC_TITLE.match(text):
+        return True
+    return False
+
+
+def _find_body_start_index(blocks: list, doc: Document, config: FormatConfig) -> int:
+    """
+    确定正文起始块索引（自动跳过封面与目录）：
+    - 找到最后一个目录段落之后的索引；
+    - 找到第一个非目录的正文一级标题索引；
+    - 取两者较大值作为正文起点（若文档既无目录也无一级标题，则从 0 开始）。
+    """
+    if not config.skip_cover_and_toc:
+        return 0
+
+    after_last_toc = 0
+    first_h1_idx: Optional[int] = None
+
+    for idx, el in enumerate(blocks):
+        if el.tag != qn("w:p"):
+            continue
+        para = Paragraph(el, doc._body)
+        if _is_toc_paragraph(para):
+            after_last_toc = idx + 1
+            continue
+
+        if first_h1_idx is None:
+            h_level = _get_heading_level_from_style(para)
+            if h_level is None and config.detect_headings_by_regex:
+                h_level = _detect_heading_level_by_text(para.text.strip())
+            if h_level == 1:
+                first_h1_idx = idx
+
+    if first_h1_idx is not None:
+        return max(after_last_toc, first_h1_idx)
+    return after_last_toc
 
 
 def _normalize_num(num: str) -> str:
@@ -230,8 +282,10 @@ def _detect_heading_level_by_text(text: str) -> Optional[int]:
         return None
     if t[-1] in "。！？；，,.;!?":
         return None
-    # 排除题注
+    # 排除题注与手打目录行（含省略号/点线引导符或制表符页码）
     if RE_FIG_CAPTION.match(t) or RE_TBL_CAPTION.match(t):
+        return None
+    if re.search(r"(?:\.{3,}|…{2,}|·{3,}|\t)\s*\d+\s*$", t):
         return None
     for pat in RE_H3_PATTERNS:
         if pat.match(t):
@@ -733,13 +787,24 @@ def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> D
         except ValueError:
             pass
 
-    # 第一遍：收集块级元素，识别标题、图片、表格、题注、独立公式
+    # 第一遍：收集块级元素，识别封面/目录保护边界
     body_el = doc.element.body
+    initial_blocks = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
+    body_start_idx = _find_body_start_index(initial_blocks, doc, config)
+    protected_els = set(initial_blocks[:body_start_idx])
+    # 同时保护正文中可能出现的任何 TOC 段落
+    if config.skip_cover_and_toc:
+        for el in initial_blocks[body_start_idx:]:
+            if el.tag == qn("w:p") and _is_toc_paragraph(Paragraph(el, doc._body)):
+                protected_els.add(el)
+    stats.front_blocks_skipped = len(protected_els)
 
-    # 如开启“为无题注图表补占位题注”，先安全补齐占位题注段落
+    # 如开启“为无题注图表补占位题注”，先安全补齐占位题注段落（跳过受保护的封面与目录）
     if config.auto_number_captions and config.add_missing_captions:
         blocks_snapshot = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
         for idx, el in enumerate(blocks_snapshot):
+            if el in protected_els:
+                continue
             if el.tag == qn("w:p") and _has_image(el):
                 # 看下一块是不是图注
                 next_is_cap = False
@@ -782,6 +847,8 @@ def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> D
     image_p_els = set()
 
     for block_idx, el in enumerate(blocks):
+        if el in protected_els:
+            continue
         if el.tag == qn("w:tbl"):
             table = Table(el, doc._body)
             if config.center_tables:
@@ -924,7 +991,7 @@ def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> D
     # 第二遍：正文交叉引用替换（此时所有图表与公式的 block_idx 和书签都已建好）
     if config.enable_cross_ref or (config.enable_equation_cross_ref and config.auto_number_equations):
         for block_idx, el in enumerate(blocks):
-            if el.tag != qn("w:p"):
+            if el in protected_els or el.tag != qn("w:p"):
                 continue
             if el in caption_p_els or el in heading_p_els or el in equation_p_els or el in image_p_els:
                 continue
@@ -944,6 +1011,8 @@ def process_docx(input_path: Path, output_path: Path, config: FormatConfig) -> D
                         p_el.remove(child)
 
         for el in blocks:
+            if el in protected_els:
+                continue
             if el.tag == qn("w:p"):
                 _replace_omml_in_p(el, config.body)
             elif el.tag == qn("w:tbl"):

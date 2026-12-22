@@ -68,6 +68,9 @@ class TextStyleConfig:
 class FormatConfig:
     """Word 自动格式刷完整配置。"""
 
+    # --- 封面与目录保护 ---
+    skip_cover_and_toc: bool = True  # 自动跳过目录及首个正文一级标题前的封面/前置内容
+
     # --- 标题识别 ---
     detect_headings_by_regex: bool = True  # 按编号规则（1. / 1.1 / 第一章）提升为标题样式
 

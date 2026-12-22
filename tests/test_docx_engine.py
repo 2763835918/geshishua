@@ -348,3 +348,78 @@ def test_inline_omml_conversion_toggle(tmp_path: Path):
     out_off = Document(str(dst_off))
     m_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math"
     assert out_off.paragraphs[0]._p.find(f".//{{{m_ns}}}oMath") is not None
+
+
+def test_cover_page_and_toc_are_preserved_untouched(tmp_path: Path):
+    # Arrange: 构造含封面标题、校徽图片、封面信息表、目录页，随后才是正文第一章与正文表格
+    src = tmp_path / "thesis_with_cover.docx"
+    dst = tmp_path / "thesis_out.docx"
+    doc = Document()
+
+    # 封面标题（故意右对齐 + 26pt，验证不被改成正文样式）
+    p_cover = doc.add_paragraph("硕士学位论文封面标题")
+    p_cover.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    p_cover.runs[0].font.size = Pt(26)
+
+    # 封面校徽图片（故意左对齐，验证不被居中也不被补占位题注）
+    p_logo = doc.add_paragraph()
+    p_logo.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p_logo.add_run().add_picture(_png_bytes(), width=Cm(2))
+
+    # 封面信息表（故意左对齐，验证不被改为三线表、不被居中）
+    cover_tbl = doc.add_table(rows=2, cols=2)
+    cover_tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+    cover_tbl.cell(0, 0).text = "姓名"
+    cover_tbl.cell(0, 1).text = "张三"
+    cover_tbl.cell(1, 0).text = "学号"
+    cover_tbl.cell(1, 1).text = "20260001"
+
+    # 目录页
+    p_toc_title = doc.add_paragraph("目 录")
+    p_toc_title.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p_toc_entry = doc.add_paragraph("第一章 绪论 ............ 1")
+    p_toc_entry.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+    # 正文从这里开始
+    doc.add_paragraph("第一章 绪论")
+    doc.add_paragraph("正文第一段内容，见表1。")
+    doc.add_paragraph("表1 正文实验数据")
+    body_tbl = doc.add_table(rows=2, cols=2)
+    body_tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+    body_tbl.cell(0, 0).text = "指标"
+    body_tbl.cell(1, 0).text = "99.1%"
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        skip_cover_and_toc=True,
+        three_line_table=True,
+        add_missing_captions=True,
+        convert_to_mathtype=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    stats = process_docx(src, dst, cfg)
+
+    # Assert
+    out = Document(str(dst))
+    assert stats.front_blocks_skipped == 5  # 封面标题 + 校徽 + 封面表 + 目录标题 + 目录项
+    assert stats.missing_captions_added == 0  # 封面校徽和封面表不得被补题注
+    assert stats.tables_formatted == 1  # 仅处理正文表，不动封面表
+
+    # 封面标题保持原样（右对齐、26pt）
+    assert out.paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.RIGHT
+    assert out.paragraphs[0].runs[0].font.size == Pt(26)
+    # 封面校徽保持左对齐
+    assert out.paragraphs[1].alignment == WD_ALIGN_PARAGRAPH.LEFT
+    # 封面表格保持左对齐且未被改为三线表
+    assert out.tables[0].alignment == WD_TABLE_ALIGNMENT.LEFT
+    assert out.tables[0]._tbl.tblPr.find(qn("w:tblBorders")) is None
+    # 目录保持原样左对齐
+    assert out.paragraphs[2].alignment == WD_ALIGN_PARAGRAPH.LEFT
+    assert out.paragraphs[3].alignment == WD_ALIGN_PARAGRAPH.LEFT
+
+    # 正文表格已被居中并转为三线表
+    assert out.tables[1].alignment == WD_TABLE_ALIGNMENT.CENTER
+    assert out.tables[1]._tbl.tblPr.find(qn("w:tblBorders")) is not None
+

@@ -64,7 +64,8 @@ def format_single_file(
 
         _emit(
             "info",
-            f"      完成排版：标题 {dstats.headings_formatted} 处（自动识别 {dstats.headings_promoted} 处），"
+            (f"      已保护跳过封面与目录共 {dstats.front_blocks_skipped} 个区块；" if dstats.front_blocks_skipped else "      ")
+            + f"完成排版：标题 {dstats.headings_formatted} 处（自动识别 {dstats.headings_promoted} 处），"
             f"正文 {dstats.body_paragraphs_formatted} 段，图居中 {dstats.figures_centered} 处，"
             f"表格 {dstats.tables_formatted} 个，图注 {dstats.fig_captions_numbered} 处，"
             f"表注 {dstats.tbl_captions_numbered} 处，独立公式编号 {dstats.equations_numbered} 处，"
