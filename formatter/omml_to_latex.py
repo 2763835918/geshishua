@@ -85,6 +85,7 @@ SYMBOL_MAP: Dict[str, str] = {
     "°": r"^\circ ",
     "…": r"\dots ",
     "⋯": r"\cdots ",
+    "‖": r"\|",
     "−": "-",
     "–": "-",
 }

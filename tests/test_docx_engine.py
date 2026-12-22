@@ -759,6 +759,55 @@ def test_all_formatted_text_forced_black_while_cover_color_preserved(tmp_path: P
         assert c is not None and c.get(qn("w:val")) == "000000"
 
 
+def test_inline_plain_text_equations_wrapped_and_at_least_spacing(tmp_path: Path):
+    # Arrange: 直接使用用户截图里的真实句子，同时放入 F-35 / PNG / dataset_yolo.mat 验证不误伤
+    from docx.enum.text import WD_LINE_SPACING
+
+    src = tmp_path / "inline_plain.docx"
+    dst = tmp_path / "inline_plain_out.docx"
+    doc = Document()
+    doc.add_paragraph(
+        "其中 T_k(·)表示平移坐标(r_k,c_k)构成的变换算子，满足欧氏距离‖p_i-p_j‖_2≥12.0m（48像素）。"
+    )
+    doc.add_paragraph(
+        "执行归一化 A_norm=|C_n|/(max(|C_n|)+ε)写出 PNG 图像，F-35 与 F35_centered.mat 及 y_n∈{0,1}。"
+    )
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        body=TextStyleConfig(line_spacing_mode="exact", line_spacing_value=20.0, first_line_indent_chars=2.0),
+        convert_to_mathtype=True,
+        convert_plain_text_equations=True,
+        fix_equation_baseline=True,
+        skip_cover_and_toc=False,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    process_docx(src, dst, cfg)
+
+    # Assert
+    out = Document(str(dst))
+    t0 = out.paragraphs[0].text
+    t1 = out.paragraphs[1].text
+
+    assert r"$T_k(\cdot )$" in t0
+    assert r"$(r_k,c_k)$" in t0
+    assert r"$\|p_i-p_j\|_2\ge 12.0m$" in t0
+    assert r"$A_{norm}=|C_n|/(max(|C_n|)+\epsilon )$" in t1
+    assert r"$y_n\in \{0,1\}$" in t1
+
+    # 普通英文缩写/型号/文件名不得被误包成公式
+    assert "$PNG$" not in t1 and "PNG" in t1
+    assert "$F-35$" not in t1 and "F-35" in t1
+    assert "$F35_centered.mat$" not in t1 and "F35_centered.mat" in t1
+
+    # 两段都因含行内公式自动从固定值 20pt 切换为最小值 20pt
+    assert out.paragraphs[0].paragraph_format.line_spacing_rule == WD_LINE_SPACING.AT_LEAST
+    assert out.paragraphs[1].paragraph_format.line_spacing_rule == WD_LINE_SPACING.AT_LEAST
+
+
+
 
 
 

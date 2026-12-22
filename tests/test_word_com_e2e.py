@@ -134,3 +134,33 @@ def test_word_com_plain_text_equation_to_mathtype(tmp_path: Path):
     assert _count_mathtype_ole(out) == 1
     assert "(5-1)" in out.paragraphs[1].text
 
+
+def test_word_com_inline_plain_text_equations_to_mathtype(tmp_path: Path):
+    # Arrange: 真实本机 Word + MathType 转换截图里的 4 个行内纯文本公式
+    src = tmp_path / "inline_plain_com.docx"
+    doc = Document()
+    doc.add_paragraph(
+        "其中 T_k(·)表示平移坐标(r_k,c_k)，满足‖p_i-p_j‖_2≥12.0m，且归一化 A_norm=|C_n|/(max(|C_n|)+ε)写出 PNG。"
+    )
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        convert_to_mathtype=True,
+        convert_plain_text_equations=True,
+        fix_equation_baseline=True,
+        skip_cover_and_toc=False,
+        update_fields_via_word=True,
+    )
+
+    # Act
+    res = format_single_file(src, cfg, output_dir=tmp_path)
+
+    # Assert
+    assert res.success, res.error_message
+    assert res.com_stats.equations_converted == 4
+    out = Document(str(res.output_path))
+    assert _count_mathtype_ole(out) == 4
+    assert "PNG" in out.paragraphs[0].text
+    assert "$" not in out.paragraphs[0].text
+
+

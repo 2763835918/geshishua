@@ -105,7 +105,16 @@ RE_EQ_RELATION = re.compile(r"[=≤≥≈≠∝≡<>]")
 RE_EQ_MATH_OP = re.compile(r"[+\-−×÷·⋅/^_∑∏∫√±α-ωΑ-Ω]|[A-Za-z_][A-Za-z0-9_]*\([^()]*\)")
 RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
 RE_MULTI_SUB = re.compile(r"([A-Za-z0-9\)\]}])_([A-Za-z0-9]{2,})")
-RE_MULTI_SUP = re.compile(r"([A-Za-z0-9\)\]}])\^([A-Za-z0-9]{2,})")
+# 行内纯文本公式候选片段（连续无空格的数学/变量符号串，允许内部含括号/下标/运算符/希腊字母）
+RE_INLINE_PLAIN_EQ_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.$\\])"
+    r"[A-Za-z0-9α-ωΑ-ΩΔΣΠΩ‖|(]"
+    r"[A-Za-z0-9_^{}()\[\]|‖·⋅×÷±+\-−=≤≥≈≠∈∉⊂⊆∪∩∼~°α-ωΑ-ΩΔΣΠΩ/.,:]*"
+    r"[A-Za-z0-9α-ωΑ-Ω°)\]}|‖]"
+)
+RE_INLINE_STRONG_MATH = re.compile(r"[=≤≥≈≠∈∉⊂⊆∪∩‖±∑∏∫√^~∼]|[α-ωΑ-ΩΔ]")
+RE_INLINE_SUB_VAR = re.compile(r"\b[A-Za-zα-ωΑ-ΩΔ]{1,3}_[A-Za-z0-9]{1,8}\b")
+RE_FILENAME_LIKE = re.compile(r"\.(?:mat|png|jpg|jpeg|gif|pdf|docx|doc|py|json|yaml|yml|txt|csv|exe|bat)\b|https?://|www\.", re.IGNORECASE)
 
 # 正文交叉引用正则
 RE_FIG_TBL_REF = re.compile(rf"(如|见)?(图|表)\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)")
@@ -841,16 +850,148 @@ def _wrap_long_latex_two_lines(tex: str, max_visible_chars: int = 58) -> str:
     return rf"\begin{{array}}{{l}} {part1} \\ \quad {part2} \end{{array}}"
 
 
+RE_MULTI_SUP = re.compile(r"([A-Za-z0-9\)\]}])\^([A-Za-z0-9]{2,})")
+
+
+def _is_inline_plain_equation_token(token: str) -> bool:
+    """判断行内片段是否为应转 MathType 的纯文本公式（排除文件名、普通英文词、纯尺寸如 81×81）。"""
+    t = token.strip()
+    if len(t) < 3 or "$" in t:
+        return False
+    if RE_FILENAME_LIKE.search(t):
+        return False
+    # 排除纯英文带连字符型号如 F-35、YOLOv8s、HRRP 等
+    if re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", t):
+        return False
+    # 排除纯数字/纯尺寸/纯百分比/纯角度如 12.0m、81×81、90°、20m×20m
+    if re.fullmatch(r"[0-9.,]+(?:[a-zA-Z%°]+)?(?:[×x][0-9.,]+(?:[a-zA-Z%°]+)?)?", t):
+        return False
+    # 排除纯日期/编号如 2026-12-22、7-2
+    if re.fullmatch(r"\d+(?:[-.:]\d+)+", t):
+        return False
+    # 排除无数学含义的普通括号说明如 (F35_centered) / (images,labels)
+    if "_" in t and not RE_INLINE_STRONG_MATH.search(t) and not RE_INLINE_SUB_VAR.search(t):
+        return False
+    # 必须包含强数学符号（关系/集合/范数/希腊字母/波浪分布）或短变量下标（如 T_k、P_k、r_k、A_norm）
+    if RE_INLINE_STRONG_MATH.search(t):
+        # 需至少含一个字母或希腊字母（避免纯符号串）
+        return bool(re.search(r"[A-Za-zα-ωΑ-ΩΔ]", t))
+    if RE_INLINE_SUB_VAR.search(t):
+        return True
+    return False
+
+
 def _plain_text_to_latex(expr: str) -> str:
     """将纯文本公式规范化为 MathType 兼容的标准 LaTeX 字符串。"""
+    # 先保护集合花括号如 {0,1} -> \{0,1\}（仅当花括号内含逗号或不在 _ / ^ 后面时）
+    s = re.sub(r"(?<![_^])\{([^{}]+)\}", r"\\{\1\\}", expr)
+    # 分布波浪号 ~ -> \sim
+    s = s.replace("~", r"\sim ")
     out_chars = []
-    for ch in expr:
+    for ch in s:
         out_chars.append(SYMBOL_MAP.get(ch, ch))
     s = "".join(out_chars)
     # 规范多字母下标/上标，例如 L_total -> L_{total}, t_norm -> t_{norm}
     s = RE_MULTI_SUB.sub(r"\1_{\2}", s)
     s = RE_MULTI_SUP.sub(r"\1^{\2}", s)
     return " ".join(s.split()).strip()
+
+
+def _wrap_inline_plain_equations_in_paragraph(p_el, style: TextStyleConfig) -> int:
+    """
+    扫描正文/表格段落中的纯文本行内公式（如 T_k(·)、(r_k,c_k)、‖p_i-p_j‖_2≥12.0m、A_norm=|C_n|/(max(|C_n|)+ε)），
+    转为 $LaTeX$ 交由 Phase 2 静默转为 MathType。跳过 Word 域内部及已有 $...$。
+    """
+    children = list(p_el)
+    new_children = []
+    i = 0
+    field_depth = 0
+    converted_cnt = 0
+
+    def _upd_depth(node, depth: int) -> int:
+        for fc in node.findall(qn("w:fldChar")):
+            ft = fc.get(qn("w:fldCharType"))
+            if ft == "begin":
+                depth += 1
+            elif ft == "end":
+                depth = max(0, depth - 1)
+        return depth
+
+    while i < len(children):
+        el = children[i]
+        if field_depth > 0 or not _is_plain_text_run(el):
+            field_depth = _upd_depth(el, field_depth)
+            new_children.append(el)
+            i += 1
+            continue
+
+        text_parts = []
+        j = i
+        while j < len(children) and _is_plain_text_run(children[j]):
+            for t in children[j].findall(qn("w:t")):
+                if t.text:
+                    text_parts.append(t.text)
+            j += 1
+        segment = "".join(text_parts)
+
+        # 找出已有 $...$ 区间，避免重复包裹
+        existing_tex_spans = [
+            (m.start(), m.end())
+            for m in re.finditer(r"\$\$[^$]+?\$\$|\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$", segment)
+        ]
+
+        def _in_existing(a: int, b: int) -> bool:
+            return any(not (b <= ea or a >= eb) for ea, eb in existing_tex_spans)
+
+        reps = []
+        for m in RE_INLINE_PLAIN_EQ_TOKEN.finditer(segment):
+            if _in_existing(m.start(), m.end()):
+                continue
+            tok = m.group(0)
+            # 去掉末尾误带入的句号/逗号/冒号
+            end = m.end()
+            while tok and tok[-1] in ".,:":
+                tok = tok[:-1]
+                end -= 1
+            # 若开头是 ( 但结尾缺少匹配的 )，去掉开头 (；反之亦然
+            while tok.startswith("(") and tok.count("(") > tok.count(")"):
+                tok = tok[1:]
+                start_adj = m.start() + (end - m.start() - len(tok))
+            else:
+                start_adj = m.start()
+            while tok.endswith(")") and tok.count(")") > tok.count("("):
+                tok = tok[:-1]
+                end -= 1
+            if not _is_inline_plain_equation_token(tok):
+                continue
+            tex = _plain_text_to_latex(tok)
+            if tex:
+                reps.append((start_adj, end, f"${tex}$"))
+                converted_cnt += 1
+
+        if not reps:
+            new_children.extend(children[i:j])
+        else:
+            pos = 0
+            for a, b, rep_str in reps:
+                if a < pos:
+                    continue
+                if a > pos:
+                    new_children.append(_make_text_run(segment[pos:a], style))
+                new_children.append(_make_text_run(rep_str, style))
+                pos = b
+            if pos < len(segment):
+                new_children.append(_make_text_run(segment[pos:], style))
+        i = j
+
+    if converted_cnt > 0:
+        for child in list(p_el):
+            if child.tag != qn("w:pPr"):
+                p_el.remove(child)
+        for node in new_children:
+            if node.tag != qn("w:pPr"):
+                p_el.append(node)
+    return converted_cnt
 
 
 def _set_heading_style(doc: Document, paragraph: Paragraph, level: int) -> None:
@@ -1778,8 +1919,11 @@ def process_docx(
                 el, block_idx, fig_map, tbl_map, eq_map, fig_list, tbl_list, config, stats
             )
 
-    # 第三遍：若开启“Word 原生公式转 MathType”，将正文及表格单元格中剩余的行内/未编号 OMML 转为 $LaTeX$
-    if config.convert_to_mathtype and config.convert_omml_equations:
+    # 第三遍：
+    # 1) 若开启“Word 原生公式转 MathType”，将正文及表格单元格中剩余的行内/未编号 OMML 转为 $LaTeX$
+    # 2) 若开启“纯文本公式转 MathType”，将正文及表格单元格中的行内纯文本公式（如 T_k(·)、A_norm=...）转为 $LaTeX$
+    #    并确保含行内公式的正文段落从固定值自动切换为最小值防裁切
+    if config.convert_to_mathtype and (config.convert_omml_equations or config.convert_plain_text_equations):
         def _replace_omml_in_p(p_el, run_style: TextStyleConfig) -> None:
             for child in list(p_el):
                 if child.tag in (f"{{{M_NS}}}oMath", f"{{{M_NS}}}oMathPara"):
@@ -1793,10 +1937,26 @@ def process_docx(
             if el in protected_els:
                 continue
             if el.tag == qn("w:p"):
-                _replace_omml_in_p(el, config.body)
+                if config.convert_omml_equations:
+                    _replace_omml_in_p(el, config.body)
+                if (
+                    config.convert_plain_text_equations
+                    and el not in caption_p_els
+                    and el not in heading_p_els
+                    and el not in equation_p_els
+                    and el not in image_p_els
+                ):
+                    cnt = _wrap_inline_plain_equations_in_paragraph(el, config.body)
+                    if cnt > 0 and config.fix_equation_baseline and config.body.line_spacing_mode == "exact":
+                        para_obj = Paragraph(el, doc._body)
+                        para_obj.paragraph_format.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+                        para_obj.paragraph_format.line_spacing = Pt(config.body.line_spacing_value)
             elif el.tag == qn("w:tbl"):
                 for p_el in el.iter(qn("w:p")):
-                    _replace_omml_in_p(p_el, config.table_text)
+                    if config.convert_omml_equations:
+                        _replace_omml_in_p(p_el, config.table_text)
+                    if config.convert_plain_text_equations:
+                        _wrap_inline_plain_equations_in_paragraph(p_el, config.table_text)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))

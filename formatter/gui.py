@@ -928,7 +928,7 @@ class MainWindow(QMainWindow):
         self.conv_mt_chk = QCheckBox("启用公式批量转为 MathType 对象")
         self.conv_omml_chk = QCheckBox("转换 Word 原生公式（OMML，如通过 Word 插入的公式）")
         self.conv_latex_chk = QCheckBox("转换 LaTeX 文本公式（支持行内 $...$ 与独立 $$...$$ / \\[...\\]）")
-        self.conv_plain_eq_chk = QCheckBox("识别并转换纯文本独立公式（如 L_total=0.5·L_BCE(...)，无须 $ 符号）")
+        self.conv_plain_eq_chk = QCheckBox("识别并转换纯文本公式（含独立公式及正文行内如 T_k(·)、A_norm=...）")
         self.fix_base_chk = QCheckBox("保护公式段落行距（防止固定行距裁切分式/积分公式）")
         mg.addWidget(self.conv_mt_chk)
         mg.addWidget(self.conv_omml_chk)
