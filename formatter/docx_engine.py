@@ -26,6 +26,10 @@ W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 O_NS = "urn:schemas-microsoft-com:office:office"
 
+# Phase 1 生成的待转 MathType 内部标记（供 Phase 2 精准区分来源，严格遵守独立开关）
+MT_MARK_START = "\u27e6MT\u27e7"
+MT_MARK_END = "\u27e6/MT\u27e7"
+
 
 ALIGN_MAP = {
     "left": WD_ALIGN_PARAGRAPH.LEFT,
@@ -68,6 +72,7 @@ class DocxProcessStats:
     cross_refs_relative: int = 0
     equations_numbered: int = 0
     eq_cross_refs_replaced: int = 0
+    protected_para_indices: List[int] = field(default_factory=list)  # 1-based Word COM 段落索引
     warnings: List[str] = field(default_factory=list)
 
 
@@ -92,6 +97,39 @@ RE_DASH_NORM = re.compile(r"[\u2010-\u2015\u2212\uff0d.]")
 # 题注正则：以 图/表 开头，后接编号（如 图1、图 1-1、表2.1、图7–2），允许有空格与题注正文
 RE_FIG_CAPTION = re.compile(rf"^图\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*(.*)$")
 RE_TBL_CAPTION = re.compile(rf"^表\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*(.*)$")
+# 若“图X/表X”后紧跟正文谓语/虚词，则属于普通正文句子而非题注
+RE_CAPTION_BODY_VERB = re.compile(
+    r"^(?:显示|给出|展示|表明|列出|说明|描述|对比|比较|总结|汇总|反映|揭示|可见|可知|中|的|是|为|分别|如|和|与|及|、|，|。)"
+)
+
+
+def _match_caption_paragraph(para: Paragraph, text: str) -> Optional[Tuple[str, str, str]]:
+    """
+    精准判断段落是否为图注或表注，避免把“图1显示了试验结果。”等正文误判为题注。
+    返回: (kind["fig"|"tbl"], raw_num, title_text) 或 None
+    """
+    if not text or len(text) > 120:
+        return None
+    m_fig = RE_FIG_CAPTION.match(text)
+    m_tbl = RE_TBL_CAPTION.match(text)
+    if not m_fig and not m_tbl:
+        return None
+    kind = "fig" if m_fig else "tbl"
+    m = m_fig if m_fig else m_tbl
+    raw_num = _normalize_num(m.group(1))
+    rest = m.group(2).strip()
+
+    # 若段落本身已是 Word 题注样式，直接放行
+    st_name = (para.style.name or "").strip().lower()
+    if st_name in ("caption", "题注"):
+        return kind, raw_num, rest
+
+    # 正文句子通常以句末标点结尾，或紧跟“显示/给出/列出/中/的”等谓语
+    if text[-1] in "。！？；":
+        return None
+    if rest and RE_CAPTION_BODY_VERB.match(rest):
+        return None
+    return kind, raw_num, rest
 
 # 独立 LaTeX 公式段落正则：$$...$$ 或 \[...\]，末尾可带手打编号 (1) / （1-1） / [1]
 RE_DISPLAY_LATEX = re.compile(
@@ -278,13 +316,52 @@ def _build_visual_heading_map(blocks: list, doc: Document, config: FormatConfig)
     return result
 
 
+def _classify_heading_level(
+    para: Paragraph,
+    text: str,
+    config: FormatConfig,
+    visual_map: Optional[Dict[object, Tuple[int, str]]] = None,
+    override_role: Optional[str] = None,
+) -> Tuple[Optional[int], str]:
+    """
+    统一标题分类函数（供 _find_body_start_index、analyze_docx_structure、process_docx 共用）。
+    优先级：手动覆写 > 已有标题样式 > 自定义规则 > 编号规则 > Word自动编号 > 视觉特征。
+    """
+    if override_role == "body":
+        return None, "手动指定"
+    if override_role in ("h1", "h2", "h3"):
+        return int(override_role[1]), "手动指定"
+
+    h_level = _get_heading_level_from_style(para)
+    if h_level is not None:
+        return h_level, "已有标题样式"
+
+    if text:
+        c_hit = _detect_heading_by_custom_rules(text, config)
+        if c_hit is not None:
+            return c_hit[0], c_hit[1]
+        if config.detect_headings_by_regex:
+            r_lvl = _detect_heading_level_by_text(text)
+            if r_lvl is not None:
+                return r_lvl, "编号规则"
+
+    n_hit = _detect_heading_by_numpr(para, config)
+    if n_hit is not None:
+        return n_hit[0], n_hit[1]
+
+    if visual_map and para._p in visual_map:
+        return visual_map[para._p]
+
+    return None, "正文"
+
+
 def _find_body_start_index(
     blocks: list, doc: Document, config: FormatConfig, visual_map: Optional[Dict[object, Tuple[int, str]]] = None
 ) -> int:
     """
     确定正文起始块索引（自动跳过封面与目录）：
     - 先找到最后一个目录段落之后的索引 after_last_toc；
-    - 再从 after_last_toc 之后寻找第一个非目录的正文一级标题（优先样式/编号，其次视觉大字号）；
+    - 再从 after_last_toc 之后使用统一分类器寻找第一个非目录的正文一级标题（优先非视觉一级标题，其次视觉大字号）；
     - 若存在目录，目录之前的大字号文本视作封面标题，不会误当正文起点。
     """
     if not config.skip_cover_and_toc:
@@ -306,24 +383,14 @@ def _find_body_start_index(
         if _is_toc_paragraph(para):
             continue
 
-        if first_explicit_h1 is None:
-            h_level = _get_heading_level_from_style(para)
-            if h_level is None and config.detect_headings_by_regex:
-                h_level = _detect_heading_level_by_text(para.text.strip())
-            if h_level is None:
-                c_hit = _detect_heading_by_custom_rules(para.text.strip(), config)
-                if c_hit is not None:
-                    h_level = c_hit[0]
-            if h_level is None:
-                n_hit = _detect_heading_by_numpr(para, config)
-                if n_hit is not None:
-                    h_level = n_hit[0]
-            if h_level == 1:
+        lvl, reason = _classify_heading_level(para, para.text.strip(), config, visual_map)
+        if lvl == 1:
+            if reason.startswith("视觉-"):
+                if first_visual_h1 is None:
+                    first_visual_h1 = idx
+            else:
                 first_explicit_h1 = idx
                 break
-
-        if first_visual_h1 is None and visual_map and el in visual_map and visual_map[el][0] == 1:
-            first_visual_h1 = idx
 
     if first_explicit_h1 is not None:
         return first_explicit_h1
@@ -934,10 +1001,13 @@ def _wrap_inline_plain_equations_in_paragraph(p_el, style: TextStyleConfig) -> i
             j += 1
         segment = "".join(text_parts)
 
-        # 找出已有 $...$ 区间，避免重复包裹
+        # 找出已有 LaTeX 区间（含 $...$、$$...$$、\[...\] 以及内部 ⟦MT⟧ 标记），避免重复包裹
         existing_tex_spans = [
             (m.start(), m.end())
-            for m in re.finditer(r"\$\$[^$]+?\$\$|\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$", segment)
+            for m in re.finditer(
+                rf"{re.escape(MT_MARK_START)}[\s\S]+?{re.escape(MT_MARK_END)}|\$\$[^$]+?\$\$|\\\[[\s\S]+?\\\]|\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$",
+                segment,
+            )
         ]
 
         def _in_existing(a: int, b: int) -> bool:
@@ -949,16 +1019,15 @@ def _wrap_inline_plain_equations_in_paragraph(p_el, style: TextStyleConfig) -> i
                 continue
             tok = m.group(0)
             # 去掉末尾误带入的句号/逗号/冒号
+            start_adj = m.start()
             end = m.end()
             while tok and tok[-1] in ".,:":
                 tok = tok[:-1]
                 end -= 1
-            # 若开头是 ( 但结尾缺少匹配的 )，去掉开头 (；反之亦然
+            # 若开头是多余的 (，逐个剥离并同步推进起始偏移，避免吞掉正文里的左括号
             while tok.startswith("(") and tok.count("(") > tok.count(")"):
                 tok = tok[1:]
-                start_adj = m.start() + (end - m.start() - len(tok))
-            else:
-                start_adj = m.start()
+                start_adj += 1
             while tok.endswith(")") and tok.count(")") > tok.count("("):
                 tok = tok[:-1]
                 end -= 1
@@ -966,7 +1035,7 @@ def _wrap_inline_plain_equations_in_paragraph(p_el, style: TextStyleConfig) -> i
                 continue
             tex = _plain_text_to_latex(tok)
             if tex:
-                reps.append((start_adj, end, f"${tex}$"))
+                reps.append((start_adj, end, f"{MT_MARK_START}${tex}${MT_MARK_END}"))
                 converted_cnt += 1
 
         if not reps:
@@ -1002,6 +1071,21 @@ def _set_heading_style(doc: Document, paragraph: Paragraph, level: int) -> None:
             return
         except KeyError:
             continue
+
+
+def _set_body_style(doc: Document, paragraph: Paragraph) -> None:
+    """将段落重置为 Word 普通正文样式并移除残留的 outlineLvl 大纲级别（防降级标题仍进目录/导航窗格）。"""
+    for name in ("Normal", "正文", "Body Text"):
+        try:
+            paragraph.style = doc.styles[name]
+            break
+        except KeyError:
+            continue
+    pPr = paragraph._p.find(qn("w:pPr"))
+    if pPr is not None:
+        outline = pPr.find(qn("w:outlineLvl"))
+        if outline is not None:
+            pPr.remove(outline)
 
 
 def _make_text_run(text: str, style: Optional[TextStyleConfig] = None):
@@ -1270,38 +1354,41 @@ def _rebuild_display_equation_paragraph(
     formula_nodes = []
 
     if eq_kind == "omml":
-        # 如果需要转为 MathType，直接将 OMML 转为 $LaTeX$ 交由 Phase 2 静默转为 MathType OLE；
-        # 否则拆出 <m:oMathPara> 内部 <m:oMath> 保留为 Word 原生公式并支持制表位右编号
+        # 递归查找（兼容开启修订模式时 <w:ins> 包裹的 <m:oMath>/<m:oMathPara>），避免清空段落导致公式丢失
         want_mt = config.convert_to_mathtype and config.convert_omml_equations
-        for child in list(p_el):
-            if child.tag == f"{{{M_NS}}}oMathPara":
-                for om in child.findall(f"{{{M_NS}}}oMath"):
-                    if want_mt:
-                        tex = omml_to_latex(om)
-                        if tex:
-                            if config.fix_equation_baseline:
-                                tex = _wrap_long_latex_two_lines(tex)
-                            formula_nodes.append(_make_text_run(f"${tex}$", config.body))
-                            continue
-                    formula_nodes.append(copy.deepcopy(om))
-            elif child.tag == f"{{{M_NS}}}oMath":
+        seen_omaths = set()
+        for om_para in p_el.iter(f"{{{M_NS}}}oMathPara"):
+            for om in om_para.findall(f"{{{M_NS}}}oMath"):
+                seen_omaths.add(om)
                 if want_mt:
-                    tex = omml_to_latex(child)
+                    tex = omml_to_latex(om)
                     if tex:
                         if config.fix_equation_baseline:
                             tex = _wrap_long_latex_two_lines(tex)
-                        formula_nodes.append(_make_text_run(f"${tex}$", config.body))
+                        formula_nodes.append(_make_text_run(f"{MT_MARK_START}${tex}${MT_MARK_END}", config.body))
                         continue
-                formula_nodes.append(copy.deepcopy(child))
+                formula_nodes.append(copy.deepcopy(om))
+        for om in p_el.iter(f"{{{M_NS}}}oMath"):
+            if om in seen_omaths:
+                continue
+            if want_mt:
+                tex = omml_to_latex(om)
+                if tex:
+                    if config.fix_equation_baseline:
+                        tex = _wrap_long_latex_two_lines(tex)
+                    formula_nodes.append(_make_text_run(f"{MT_MARK_START}${tex}${MT_MARK_END}", config.body))
+                    continue
+            formula_nodes.append(copy.deepcopy(om))
     elif eq_kind == "mathtype":
-        for child in list(p_el):
-            if child.tag == qn("w:r") and child.find(qn("w:object")) is not None:
-                formula_nodes.append(copy.deepcopy(child))
+        # 递归提取包含 MathType OLE 对象的 <w:r>（兼容修订 <w:ins>）
+        for r_el in p_el.iter(qn("w:r")):
+            if r_el.find(qn("w:object")) is not None:
+                formula_nodes.append(copy.deepcopy(r_el))
     elif eq_kind == "latex":
         full_text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
         m_tex = RE_DISPLAY_LATEX.match(full_text)
         tex_str = m_tex.group(1).strip() if m_tex else full_text
-        if config.convert_to_mathtype and config.fix_equation_baseline:
+        if config.convert_to_mathtype and config.convert_latex_equations and config.fix_equation_baseline:
             if tex_str.startswith("$$") and tex_str.endswith("$$"):
                 inner = _wrap_long_latex_two_lines(tex_str[2:-2].strip())
                 tex_str = f"$${inner}$$"
@@ -1316,9 +1403,13 @@ def _rebuild_display_equation_paragraph(
             tex = _plain_text_to_latex(expr or full_text)
             if config.fix_equation_baseline:
                 tex = _wrap_long_latex_two_lines(tex)
-            formula_nodes.append(_make_text_run(f"${tex}$", config.body))
+            formula_nodes.append(_make_text_run(f"{MT_MARK_START}${tex}${MT_MARK_END}", config.body))
         else:
             formula_nodes.append(_make_text_run(expr or full_text, config.body))
+
+    # 安全校验：若未能提取到任何公式节点，绝不清空原段落
+    if not formula_nodes:
+        return ""
 
     _clear_paragraph_children(p_el)
     _clear_paragraph_indents(paragraph)
@@ -1575,24 +1666,14 @@ def analyze_docx_structure(
             para_idx += 1
             continue
 
-        if text and len(text) <= 120 and (RE_FIG_CAPTION.match(text) or RE_TBL_CAPTION.match(text)):
+        if _match_caption_paragraph(para, text) is not None:
             items.append(ParagraphAnalysisItem(para_idx, "caption", "图表题注", preview, editable=False))
             para_idx += 1
             continue
 
-        h_level = _get_heading_level_from_style(para)
+        h_level, reason = _classify_heading_level(para, text, config, visual_map)
         if h_level is not None:
-            items.append(ParagraphAnalysisItem(para_idx, f"h{h_level}", "已有标题样式", preview, editable=True))
-        elif (c_hit := _detect_heading_by_custom_rules(text, config)) is not None:
-            items.append(ParagraphAnalysisItem(para_idx, f"h{c_hit[0]}", c_hit[1], preview, editable=True))
-        elif config.detect_headings_by_regex and text and _detect_heading_level_by_text(text) is not None:
-            lv = _detect_heading_level_by_text(text)
-            items.append(ParagraphAnalysisItem(para_idx, f"h{lv}", "编号规则", preview, editable=True))
-        elif (n_hit := _detect_heading_by_numpr(para, config)) is not None:
-            items.append(ParagraphAnalysisItem(para_idx, f"h{n_hit[0]}", n_hit[1], preview, editable=True))
-        elif el in visual_map:
-            lv, v_reason = visual_map[el]
-            items.append(ParagraphAnalysisItem(para_idx, f"h{lv}", v_reason, preview, editable=True))
+            items.append(ParagraphAnalysisItem(para_idx, f"h{h_level}", reason, preview, editable=True))
         else:
             items.append(ParagraphAnalysisItem(para_idx, "body", "正文", preview or "(空行)", editable=True))
         para_idx += 1
@@ -1685,6 +1766,10 @@ def process_docx(
     fig_seq = 0
     tbl_seq = 0
     eq_seq = 0
+    # 独立全局书签计数器（跨章永不重置，避免 _RefEq_N / _RefFig_N / _RefTbl_N 重复）
+    eq_bm_counter = 0
+    fig_bm_counter = 0
+    tbl_bm_counter = 0
 
     fig_map: Dict[str, AnchorItem] = {}
     tbl_map: Dict[str, AnchorItem] = {}
@@ -1754,7 +1839,8 @@ def process_docx(
             equation_p_els.add(el)
             if config.auto_number_equations:
                 eq_seq += 1
-                bm_name = f"_RefEq_{len(eq_map) + 1}"
+                eq_bm_counter += 1
+                bm_name = f"_RefEq_{eq_bm_counter}"
                 display_num = _rebuild_display_equation_paragraph(
                     para,
                     eq_kind,
@@ -1766,32 +1852,45 @@ def process_docx(
                     printable_width_twips,
                     config,
                 )
+                if not display_num:
+                    stats.warnings.append(f"跳过无法提取内容的独立公式段落，已保留原文：{text[:30]}")
+                    eq_seq -= 1
+                    eq_bm_counter -= 1
+                    continue
                 bm_id_counter += 1
-                key = manual_eq_num or str(eq_seq)
-                eq_map[key] = AnchorItem("eq", key, bm_name, block_idx, display_num)
+                item = AnchorItem("eq", manual_eq_num or f"{chapter_label}-{eq_seq}", bm_name, block_idx, display_num)
+                # 同时登记原始手打编号、完整章节号（如 1-1 / 2-1）与全局序号，避免跨章键覆盖
+                if manual_eq_num:
+                    eq_map[manual_eq_num] = item
+                if config.numbering_mode == "chapter":
+                    eq_map[f"{chapter_label}-{eq_seq}"] = item
+                    eq_map.setdefault(str(eq_bm_counter), item)
+                else:
+                    eq_map[str(eq_seq)] = item
                 stats.equations_numbered += 1
             elif eq_kind == "plain_text" and config.convert_to_mathtype and config.convert_plain_text_equations:
                 _, expr, _ = _is_plain_text_equation(text)
                 tex = _plain_text_to_latex(expr or text)
+                if config.fix_equation_baseline:
+                    tex = _wrap_long_latex_two_lines(tex)
                 _clear_paragraph_children(el)
                 _clear_paragraph_indents(para)
                 para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-                el.append(_make_text_run(f"${tex}$", config.body))
+                el.append(_make_text_run(f"{MT_MARK_START}${tex}${MT_MARK_END}", config.body))
             continue
 
-        # 3) 图表题注段落（统一套用 Word 原生 Caption/题注样式，不再挂在正文样式下）
-        m_fig = RE_FIG_CAPTION.match(text) if text and len(text) <= 120 else None
-        m_tbl = RE_TBL_CAPTION.match(text) if text and len(text) <= 120 else None
-
-        if m_fig:
+        # 3) 图表题注段落（精准排除“图1显示了…”等正文句，统一套用 Word 原生 题注 样式）
+        cap_match = _match_caption_paragraph(para, text)
+        if cap_match is not None and cap_match[0] == "fig":
             caption_p_els.add(el)
             _set_caption_style(doc, para, cap_style)
             if config.auto_number_captions:
                 fig_seq += 1
-                old_num = _normalize_num(m_fig.group(1))
-                title_text = m_fig.group(2)
-                bm_name = f"_RefFig_{len(fig_list) + 1}"
+                fig_bm_counter += 1
+                old_num = cap_match[1]
+                title_text = cap_match[2]
+                bm_name = f"_RefFig_{fig_bm_counter}"
                 display_num = _rebuild_caption_paragraph(
                     el,
                     "图",
@@ -1809,19 +1908,22 @@ def process_docx(
                 fig_list.append(item)
                 if old_num != "0":
                     fig_map[old_num] = item
+                if config.numbering_mode == "chapter":
+                    fig_map.setdefault(f"{chapter_label}-{fig_seq}", item)
                 stats.fig_captions_numbered += 1
             if config.apply_typography or config.center_figures:
                 _apply_paragraph_style(para, config.caption, format_runs=True)
             continue
 
-        if m_tbl:
+        if cap_match is not None and cap_match[0] == "tbl":
             caption_p_els.add(el)
             _set_caption_style(doc, para, cap_style)
             if config.auto_number_captions:
                 tbl_seq += 1
-                old_num = _normalize_num(m_tbl.group(1))
-                title_text = m_tbl.group(2)
-                bm_name = f"_RefTbl_{len(tbl_list) + 1}"
+                tbl_bm_counter += 1
+                old_num = cap_match[1]
+                title_text = cap_match[2]
+                bm_name = f"_RefTbl_{tbl_bm_counter}"
                 display_num = _rebuild_caption_paragraph(
                     el,
                     "表",
@@ -1839,45 +1941,22 @@ def process_docx(
                 tbl_list.append(item)
                 if old_num != "0":
                     tbl_map[old_num] = item
+                if config.numbering_mode == "chapter":
+                    tbl_map.setdefault(f"{chapter_label}-{tbl_seq}", item)
                 stats.tbl_captions_numbered += 1
             if config.apply_typography or config.center_tables:
                 _apply_paragraph_style(para, config.caption, format_runs=True)
             continue
 
-        # 4) 标题识别与格式化（优先级：手动覆写 > 已有标题样式 > 自定义规则 > 编号规则 > Word自动编号 > 视觉特征）
+        # 4) 标题识别与格式化（统一分类器，手动降级为正文时真正清除 Heading 样式与大纲级别）
         ov_role = el_override_role.get(el)
-        if ov_role == "body":
-            h_level = None
-        elif ov_role in ("h1", "h2", "h3"):
-            h_level = int(ov_role[1])
-            if _get_heading_level_from_style(para) != h_level:
-                _set_heading_style(doc, para, h_level)
-                stats.headings_promoted += 1
-        else:
-            h_level = _get_heading_level_from_style(para)
-            if h_level is None and text:
-                c_hit = _detect_heading_by_custom_rules(text, config)
-                if c_hit is not None:
-                    _set_heading_style(doc, para, c_hit[0])
-                    h_level = c_hit[0]
-                    stats.headings_promoted += 1
-            if h_level is None and config.detect_headings_by_regex and text:
-                detected = _detect_heading_level_by_text(text)
-                if detected is not None:
-                    _set_heading_style(doc, para, detected)
-                    h_level = detected
-                    stats.headings_promoted += 1
-            if h_level is None:
-                n_hit = _detect_heading_by_numpr(para, config)
-                if n_hit is not None:
-                    _set_heading_style(doc, para, n_hit[0])
-                    h_level = n_hit[0]
-                    stats.headings_promoted += 1
-            if h_level is None and el in visual_map:
-                detected = visual_map[el][0]
-                _set_heading_style(doc, para, detected)
-                h_level = detected
-                stats.headings_promoted += 1
+        if ov_role == "body" and _get_heading_level_from_style(para) is not None:
+            _set_body_style(doc, para)
+
+        h_level, _ = _classify_heading_level(para, text, config, visual_map, override_role=ov_role)
+        if h_level is not None and _get_heading_level_from_style(para) != h_level:
+            _set_heading_style(doc, para, h_level)
+            stats.headings_promoted += 1
 
         if h_level is not None:
             heading_p_els.add(el)
@@ -1925,13 +2004,14 @@ def process_docx(
     #    并确保含行内公式的正文段落从固定值自动切换为最小值防裁切
     if config.convert_to_mathtype and (config.convert_omml_equations or config.convert_plain_text_equations):
         def _replace_omml_in_p(p_el, run_style: TextStyleConfig) -> None:
-            for child in list(p_el):
-                if child.tag in (f"{{{M_NS}}}oMath", f"{{{M_NS}}}oMathPara"):
-                    tex = omml_to_latex(child)
-                    if tex:
-                        r_tex = _make_text_run(f"${tex}$", run_style)
-                        child.addprevious(r_tex)
-                        p_el.remove(child)
+            for om_el in list(p_el.iter(f"{{{M_NS}}}oMathPara")) + list(p_el.iter(f"{{{M_NS}}}oMath")):
+                if om_el.getparent() is None:
+                    continue
+                tex = omml_to_latex(om_el)
+                if tex:
+                    r_tex = _make_text_run(f"{MT_MARK_START}${tex}${MT_MARK_END}", run_style)
+                    om_el.addprevious(r_tex)
+                    om_el.getparent().remove(om_el)
 
         for el in blocks:
             if el in protected_els:
@@ -1957,6 +2037,20 @@ def process_docx(
                         _replace_omml_in_p(p_el, config.table_text)
                     if config.convert_plain_text_equations:
                         _wrap_inline_plain_equations_in_paragraph(p_el, config.table_text)
+
+    # 记录受保护段落（含受保护表格内的段落）的 1-based 顺序索引，供 Phase 2 Word COM 同步跳过
+    com_p_idx = 0
+    for el in body_el:
+        if el.tag == qn("w:p"):
+            com_p_idx += 1
+            if el in protected_els:
+                stats.protected_para_indices.append(com_p_idx)
+        elif el.tag == qn("w:tbl"):
+            is_prot_tbl = el in protected_els
+            for _ in el.iter(qn("w:p")):
+                com_p_idx += 1
+                if is_prot_tbl:
+                    stats.protected_para_indices.append(com_p_idx)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))

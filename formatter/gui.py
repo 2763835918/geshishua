@@ -53,7 +53,7 @@ from .config import (
     get_builtin_presets,
 )
 from .docx_engine import ParagraphAnalysisItem, analyze_docx_structure
-from .pipeline import FileProcessResult, format_single_file
+from .pipeline import FileProcessResult, format_single_file, plan_batch_output_paths
 
 
 APP_QSS = """
@@ -640,6 +640,8 @@ class FormatWorker(QThread):
     def run(self) -> None:
         results: List[FileProcessResult] = []
         total = len(self.files)
+        # 批量开始前统一规划输出路径，彻底防止覆盖待处理的其他原稿或跨目录重名文件
+        output_plan = plan_batch_output_paths(self.files, self.config, output_dir=self.output_dir)
         for idx, path in enumerate(self.files, start=1):
             self.log_signal.emit("info", f"================ ({idx}/{total}) {path.name} ================")
             ov = self.file_overrides.get(str(path.resolve()))
@@ -649,6 +651,7 @@ class FormatWorker(QThread):
                 output_dir=self.output_dir,
                 log=lambda lvl, msg: self.log_signal.emit(lvl, msg),
                 paragraph_overrides=ov,
+                explicit_output_path=output_plan[path],
             )
             results.append(res)
             self.progress_signal.emit(idx, total)

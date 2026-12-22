@@ -2,20 +2,51 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Set, Tuple
 
 from .config import FormatConfig
+from .docx_engine import MT_MARK_END, MT_MARK_START
 
 
 LogCallback = Callable[[str, str], None]
+
+# 仅匹配 Phase 1 生成的内部标记公式（⟦MT⟧$...$⟦/MT⟧）
+RE_MARKED_TEX = re.compile(
+    rf"{re.escape(MT_MARK_START)}(\$\$[^$]+?\$\$|\$(?!\s)(?:[^$\\\r\n]|\\.)+?(?<!\s)\$){re.escape(MT_MARK_END)}"
+)
 
 # 匹配 $$...$$、\[...\]、$...$（行内 $...$ 不跨越中文句读标点与换行，防止单美元货币与后续公式误配对）
 RE_TEX_SPAN = re.compile(
     r"(\$\$[^$]+?\$\$|\\\[[\s\S]+?\\\]|\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$)"
 )
+
+# 同时匹配内部标记公式与普通 LaTeX 公式
+RE_ALL_TEX_SPAN = re.compile(
+    rf"({re.escape(MT_MARK_START)}(?:\$\$[^$]+?\$\$|\$(?!\s)(?:[^$\\\r\n]|\\.)+?(?<!\s)\$){re.escape(MT_MARK_END)}"
+    r"|\$\$[^$]+?\$\$|\\\[[\s\S]+?\\\]|\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$)"
+)
+
+
+def is_mathtype_plugin_installed() -> bool:
+    """快速前置检测本机 Word 启动目录中是否存在 MathType 加载项（<1ms，不启动 Word）。"""
+    appdata = os.environ.get("APPDATA", "")
+    candidates = []
+    if appdata:
+        candidates.append(Path(appdata) / "Microsoft" / "Word" / "STARTUP")
+    for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", "")):
+        if base:
+            candidates.append(Path(base) / "MathType" / "Office Support" / "64")
+            candidates.append(Path(base) / "MathType" / "Office Support" / "32")
+    for d in candidates:
+        if d.exists():
+            for p in d.glob("MathType*.dot*"):
+                if p.is_file():
+                    return True
+    return False
 
 
 @dataclass
@@ -43,27 +74,43 @@ def _is_mathtype_loaded(word_app) -> bool:
     return False
 
 
-def _update_all_fields(wdoc) -> None:
-    """全篇刷新正文、页眉页脚、文本框中的全部 Word 域（SEQ / STYLEREF / REF）。"""
+def _update_all_fields(wdoc) -> Tuple[bool, List[str]]:
+    """
+    全篇刷新正文、页眉页脚、文本框中的全部 Word 域（SEQ / STYLEREF / REF）。
+    返回: (all_ok, warnings)
+    """
+    errors: List[str] = []
+    any_succeeded = False
+
     try:
-        wdoc.Fields.Update()
-    except Exception:
-        pass
+        rc = wdoc.Fields.Update()
+        if rc and int(rc) != 0:
+            errors.append(f"正文域刷新存在未更新项（Word 返回第 {rc} 个域异常）。")
+        else:
+            any_succeeded = True
+    except Exception as exc:
+        errors.append(f"正文域刷新失败：{exc}")
 
     try:
         for story in wdoc.StoryRanges:
             curr = story
             while curr is not None:
                 try:
-                    curr.Fields.Update()
-                except Exception:
-                    pass
+                    rc = curr.Fields.Update()
+                    if rc and int(rc) != 0:
+                        errors.append(f"扩展区域（页眉/页脚/文本框）域刷新异常（返回值 {rc}）。")
+                    else:
+                        any_succeeded = True
+                except Exception as exc:
+                    errors.append(f"扩展区域域刷新失败：{exc}")
                 try:
                     curr = curr.NextStoryRange
                 except Exception:
                     break
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"遍历文档 StoryRanges 失败：{exc}")
+
+    return (any_succeeded and not errors), errors
 
 
 def _convert_via_scratch_paragraph(word_app, wdoc, target_rng, normalized: str) -> bool:
@@ -92,23 +139,33 @@ def _convert_via_scratch_paragraph(word_app, wdoc, target_rng, normalized: str) 
     return converted
 
 
-def _convert_tex_in_paragraph(word_app, wdoc, para, stats: WordComStats) -> None:
+def _convert_tex_in_paragraph(
+    word_app, wdoc, para, stats: WordComStats, include_raw_latex: bool = True
+) -> None:
     r"""
-    在单个 Word 段落内将所有 LaTeX 公式（$$...$$ / \[...\] / $...$）
-    静默替换为真正的 MathType OLE 公式对象，同时保留段落其余文字与制表位编号。
+    在单个 Word 段落内将待转换的公式（Phase 1 标记的 ⟦MT⟧$...$⟦/MT⟧，以及当 include_raw_latex=True 时的
+    原生 $$...$$ / \[...\] / $...$）静默替换为真正的 MathType OLE 公式对象。
     """
-    # 从后往前替换，避免前面长度变化导致后续字符索引偏移
     p_range = para.Range
     text = p_range.Text
-    if "$" not in text and r"\[" not in text:
-        return
+    if include_raw_latex:
+        if "$" not in text and r"\[" not in text and MT_MARK_START not in text:
+            return
+        pattern = RE_ALL_TEX_SPAN
+    else:
+        if MT_MARK_START not in text:
+            return
+        pattern = RE_MARKED_TEX
 
-    matches = list(RE_TEX_SPAN.finditer(text))
+    matches = list(pattern.finditer(text))
     if not matches:
         return
 
     for m in reversed(matches):
-        token = m.group(0)
+        raw_token = m.group(0)
+        is_marked = raw_token.startswith(MT_MARK_START) and raw_token.endswith(MT_MARK_END)
+        token = raw_token[len(MT_MARK_START) : -len(MT_MARK_END)] if is_marked else raw_token
+
         # 统一规范为单 $...$，避免 MTCommand_TeXToggle 在含制表位/编号的段落中残留外层 $
         if token.startswith("$$") and token.endswith("$$"):
             inner = token[2:-2].strip()
@@ -116,7 +173,7 @@ def _convert_tex_in_paragraph(word_app, wdoc, para, stats: WordComStats) -> None
             inner = token[2:-2].strip()
         else:
             inner = token[1:-1].strip()
-            if _looks_like_currency(inner):
+            if not is_marked and _looks_like_currency(inner):
                 continue
 
         if not inner:
@@ -162,6 +219,7 @@ def process_word_com(
     docx_path: Path,
     config: FormatConfig,
     log: Optional[LogCallback] = None,
+    protected_para_indices: Optional[Set[int]] = None,
 ) -> WordComStats:
     """在后台调用本机 Microsoft Word 执行 MathType 公式转换与全篇域刷新。"""
     import pythoncom
@@ -172,6 +230,7 @@ def process_word_com(
             log(level, msg)
 
     stats = WordComStats()
+    protected = protected_para_indices or set()
     pythoncom.CoInitialize()
     word_app = None
     wdoc = None
@@ -196,10 +255,18 @@ def process_word_com(
                 )
             else:
                 _emit("info", "      已检测到 MathType 插件，正在静默转换公式…")
-                # Word COM 的 wdoc.Paragraphs 已包含正文段落与表格单元格内的全部段落
+                # Word COM 的 wdoc.Paragraphs 已包含正文段落与表格单元格内的全部段落；跳过受保护的封面/目录/手动skip段落
                 para_count = wdoc.Paragraphs.Count
                 for idx in range(1, para_count + 1):
-                    _convert_tex_in_paragraph(word_app, wdoc, wdoc.Paragraphs(idx), stats)
+                    if idx in protected:
+                        continue
+                    _convert_tex_in_paragraph(
+                        word_app,
+                        wdoc,
+                        wdoc.Paragraphs(idx),
+                        stats,
+                        include_raw_latex=config.convert_latex_equations,
+                    )
 
                 # 若开启基线/行距保护：
                 # 1) 独立公式段落（带制表位）：单倍行距 + 超宽公式自动等比微缩防编号掉到下一行居中
@@ -251,9 +318,13 @@ def process_word_com(
                 )
 
         if config.update_fields_via_word:
-            _update_all_fields(wdoc)
-            stats.fields_updated = True
-            _emit("info", "      已完成全篇域刷新（自动编号与交叉引用已生效）。")
+            ok, field_errs = _update_all_fields(wdoc)
+            stats.fields_updated = ok
+            stats.warnings.extend(field_errs)
+            if ok:
+                _emit("info", "      已完成全篇域刷新（自动编号与交叉引用已生效）。")
+            else:
+                _emit("warn", "      全篇域刷新存在异常，部分编号/交叉引用可能需在 Word 中按 Ctrl+A 再按 F9 手动更新。")
 
         wdoc.Save()
     finally:
