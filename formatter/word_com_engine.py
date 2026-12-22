@@ -139,6 +139,65 @@ def _convert_via_scratch_paragraph(word_app, wdoc, target_rng, normalized: str) 
     return converted
 
 
+def _escape_word_find_text(s: str) -> str:
+    """在 Word Range.Find（非通配符模式）中，'^' 是特殊转义前缀，需转义为 '^^'。"""
+    return s.replace("^", "^^")
+
+
+def _locate_token_range(wdoc, para, raw_token: str, search_start: int):
+    """
+    使用 Word 原生 Range.Find 在段落内精确定位 raw_token 的真实 Story 坐标。
+    彻底避免段落含 REF/SEQ 域、书签或 InlineShape 时 `p_range.Start + m.start()` 偏移错位导致的“无法删除范围”错误。
+    """
+    p_rng = para.Range
+    p_end = p_rng.End
+
+    if search_start >= p_end:
+        return None
+
+    esc = _escape_word_find_text(raw_token)
+    if len(esc) <= 250:
+        r = wdoc.Range(search_start, p_end)
+        f = r.Find
+        f.ClearFormatting()
+        f.MatchWildcards = False
+        f.MatchCase = True
+        f.Forward = True
+        f.Wrap = 0  # wdFindStop
+        if f.Execute(FindText=esc):
+            if r.Start >= search_start and r.End <= p_end:
+                return wdoc.Range(r.Start, r.End)
+        return None
+
+    # 超长公式（>250 字符，如两行 array 公式）：分段定位首尾再校验
+    prefix = _escape_word_find_text(raw_token[:100])
+    suffix = _escape_word_find_text(raw_token[-100:])
+    r1 = wdoc.Range(search_start, p_end)
+    f1 = r1.Find
+    f1.ClearFormatting()
+    f1.MatchWildcards = False
+    f1.MatchCase = True
+    f1.Forward = True
+    f1.Wrap = 0
+    if not f1.Execute(FindText=prefix) or r1.Start < search_start or r1.End > p_end:
+        return None
+
+    r2 = wdoc.Range(r1.End, p_end)
+    f2 = r2.Find
+    f2.ClearFormatting()
+    f2.MatchWildcards = False
+    f2.MatchCase = True
+    f2.Forward = True
+    f2.Wrap = 0
+    if not f2.Execute(FindText=suffix) or r2.End > p_end:
+        return None
+
+    cand = wdoc.Range(r1.Start, r2.End)
+    if cand.Text == raw_token:
+        return cand
+    return None
+
+
 def _convert_tex_in_paragraph(
     word_app,
     wdoc,
@@ -166,7 +225,8 @@ def _convert_tex_in_paragraph(
     if not matches:
         return
 
-    for m in reversed(matches):
+    search_start = p_range.Start
+    for m in matches:
         raw_token = m.group(0)
         is_marked = raw_token.startswith(MT_MARK_START) and raw_token.endswith(MT_MARK_END)
         token = raw_token[len(MT_MARK_START) : -len(MT_MARK_END)] if is_marked else raw_token
@@ -184,10 +244,14 @@ def _convert_tex_in_paragraph(
         if not inner:
             continue
 
-        start_pos = p_range.Start + m.start()
-        end_pos = p_range.Start + m.end()
         try:
-            target_rng = wdoc.Range(start_pos, end_pos)
+            target_rng = _locate_token_range(wdoc, para, raw_token, search_start)
+            if target_rng is None:
+                stats.equations_failed += 1
+                stats.warnings.append(f"公式未能精确定位（{token[:30]}）")
+                continue
+
+            start_pos = target_rng.Start
             normalized = f"${inner}$"
             if target_rng.Text != normalized:
                 target_rng.Text = normalized
@@ -200,6 +264,7 @@ def _convert_tex_in_paragraph(
 
             if wdoc.InlineShapes.Count > before_shapes:
                 stats.equations_converted += 1
+                search_start = start_pos + 1
             else:
                 # 若原地转换未生效（如表格特殊单元格），先恢复干净文本再走临时段落无缝回退
                 # MathType 失败时偶尔会在末尾多出一个 '.'，同步清理
@@ -212,8 +277,10 @@ def _convert_tex_in_paragraph(
 
                 if _convert_via_scratch_paragraph(word_app, wdoc, replace_rng, normalized):
                     stats.equations_converted += 1
+                    search_start = start_pos + 1
                 else:
                     stats.equations_failed += 1
+                    search_start = replace_rng.End
                     stats.warnings.append(f"公式未能转为 MathType 对象（{token[:30]}）")
         except Exception as exc:
             stats.equations_failed += 1
@@ -265,7 +332,7 @@ def process_word_com(
                 # 线性枚举 wdoc.Paragraphs（避免 wdoc.Paragraphs(idx) 的 O(N^2) COM 随机索引开销），
                 # 先筛选出真正包含待转公式的段落并统计总数，便于实时输出进度
                 scan_pattern = RE_ALL_TEX_SPAN if config.convert_latex_equations else RE_MARKED_TEX
-                target_paras = []
+                target_para_indices: List[int] = []
                 total_candidates = 0
                 for idx, para in enumerate(wdoc.Paragraphs, start=1):
                     if idx in protected:
@@ -282,7 +349,7 @@ def process_word_com(
                             continue
                     m_cnt = len(scan_pattern.findall(p_txt))
                     if m_cnt > 0:
-                        target_paras.append(para)
+                        target_para_indices.append(idx)
                         total_candidates += m_cnt
 
                 _emit(
@@ -298,11 +365,13 @@ def process_word_com(
                     ):
                         _emit("info", f"      MathType 转换进度：{processed_eq[0]} / {total_candidates}…")
 
-                for para in target_paras:
+                for idx in target_para_indices:
+                    if idx > wdoc.Paragraphs.Count:
+                        continue
                     _convert_tex_in_paragraph(
                         word_app,
                         wdoc,
-                        para,
+                        wdoc.Paragraphs(idx),
                         stats,
                         include_raw_latex=config.convert_latex_equations,
                         on_progress=_on_eq_step,

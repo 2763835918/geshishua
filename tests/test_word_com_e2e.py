@@ -164,3 +164,34 @@ def test_word_com_inline_plain_text_equations_to_mathtype(tmp_path: Path):
     assert "$" not in out.paragraphs[0].text
 
 
+def test_word_com_inline_equation_after_ref_field_no_delete_range_error(tmp_path: Path):
+    # Arrange: 段落内同时存在交叉引用域（如图1）和后续行内公式（rc_cor、t=5.5s、x^2），验证不再触发“无法删除范围”
+    src = tmp_path / "ref_before_eq.docx"
+    doc = Document()
+    doc.add_paragraph("1. 测试章")
+    doc.add_paragraph("图1 测试图")
+    doc.add_paragraph("如图1所示，在时刻 t=5.5s 时，距离变量 rc_cor 满足 $x^2+y^2=1$。")
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        convert_to_mathtype=True,
+        convert_latex_equations=True,
+        convert_plain_text_equations=True,
+        enable_cross_ref=True,
+        cross_ref_mode="exact_ref",
+        update_fields_via_word=True,
+    )
+
+    # Act
+    res = format_single_file(src, cfg, output_dir=tmp_path)
+
+    # Assert
+    assert res.success, res.error_message
+    assert res.com_stats.equations_failed == 0, res.com_stats.warnings
+    assert res.com_stats.equations_converted == 3
+    out = Document(str(res.output_path))
+    assert _count_mathtype_ole(out) == 3
+    assert "$" not in out.paragraphs[2].text
+
+
+
