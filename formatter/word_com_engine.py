@@ -202,15 +202,43 @@ def process_word_com(
                     _convert_tex_in_paragraph(word_app, wdoc, wdoc.Paragraphs(idx), stats)
 
                 # 若开启基线/行距保护：
-                # 1) 独立公式段落（带制表位）使用单倍行距
-                # 2) 含行内 MathType 公式的正文段落，若行距为固定值(wdLineSpaceExactly=4)，自动改为最小值(wdLineSpaceAtLeast=3)
+                # 1) 独立公式段落（带制表位）：单倍行距 + 超宽公式自动等比微缩防编号掉到下一行居中
+                # 2) 含行内 MathType 公式的正文段落：若行距为固定值(4)，自动改为最小值(3)
                 if config.fix_equation_baseline:
+                    try:
+                        ps = wdoc.PageSetup
+                        printable_pt = float(ps.PageWidth - ps.LeftMargin - ps.RightMargin)
+                    except Exception:
+                        printable_pt = 415.0  # A4 默认可用宽度 ~14.65cm
+
+                    max_eq_width_pt = max(200.0, printable_pt - 54.0)
+
                     for idx in range(1, wdoc.Paragraphs.Count + 1):
                         p = wdoc.Paragraphs(idx)
                         if p.Range.InlineShapes.Count > 0:
                             try:
                                 if "\t" in p.Range.Text:
                                     p.Format.LineSpacingRule = 0  # wdLineSpaceSingle
+                                    # 检查独立公式是否超宽导致右侧编号换行
+                                    if p.Range.InlineShapes.Count == 1:
+                                        sh = p.Range.InlineShapes(1)
+                                        w_pt = float(sh.Width)
+                                        if w_pt > max_eq_width_pt:
+                                            ratio = max_eq_width_pt / w_pt
+                                            if ratio >= 0.78:
+                                                # 轻度超宽：等比微缩，让公式和右侧编号稳稳保持同一行
+                                                sh.LockAspectRatio = True
+                                                sh.Width = max_eq_width_pt
+                                            else:
+                                                # 极端超宽：最多缩至 80% 保证可读，移除居中制表位使编号在行末右对齐
+                                                sh.LockAspectRatio = True
+                                                sh.Width = min(w_pt * 0.80, printable_pt - 6.0)
+                                                try:
+                                                    p.Format.TabStops.ClearAll()
+                                                    # 2 = wdAlignTabRight
+                                                    p.Format.TabStops.Add(printable_pt, 2)
+                                                except Exception:
+                                                    pass
                                 elif p.Format.LineSpacingRule == 4:  # wdLineSpaceExactly
                                     p.Format.LineSpacingRule = 3  # wdLineSpaceAtLeast
                             except Exception:
