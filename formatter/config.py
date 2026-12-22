@@ -193,6 +193,7 @@ class FormatConfig:
     convert_to_mathtype: bool = True
     convert_omml_equations: bool = True  # Word 原生公式 (OMML)
     convert_latex_equations: bool = True  # LaTeX 文本公式 ($...$ / $$...$$)
+    convert_plain_text_equations: bool = True  # 纯文本独立公式（如 L_total=0.5·L_BCE(...)）
     fix_equation_baseline: bool = True  # 消除行内公式悬浮/偏高问题
     auto_number_equations: bool = True  # 独立公式居中 + 右对齐自动编号 (1) / (1-1)
     enable_equation_cross_ref: bool = True  # 正文中的 式(1) / 公式(1-1) 转为动态 REF 域

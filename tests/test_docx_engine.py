@@ -166,9 +166,15 @@ def test_caption_continuous_and_chapter_numbering(tmp_path: Path):
     assert r"SEQ Table \* ARABIC" in cont_instrs
     assert not any("STYLEREF" in s for s in cont_instrs)
 
-    assert r"STYLEREF 1 \s" in chap_instrs
+    # 手打章节号“1. 第一章”“2. 第二章”直接写入“1-”“2-”+ SEQ \s 1，避免 STYLEREF 读空出现“图-1”
+    chap_doc = Document(str(dst_chap))
+    assert "图 1-1" in chap_doc.paragraphs[1].text
+    assert "表 2-1" in chap_doc.paragraphs[3].text
     assert r"SEQ Figure \* ARABIC \s 1" in chap_instrs
     assert r"SEQ Table \* ARABIC \s 1" in chap_instrs
+    # 图注和表注已套用原生 Caption 样式（不再是 Normal/正文）
+    assert chap_doc.paragraphs[1].style.name.lower() in ("caption", "题注")
+    assert chap_doc.paragraphs[3].style.name.lower() in ("caption", "题注")
 
 
 def test_add_missing_captions_only_when_absent(tmp_path: Path):
@@ -225,7 +231,7 @@ def test_display_equation_tab_stops_and_right_numbering(tmp_path: Path):
     tab_vals = [t.get(qn("w:val")) for t in tabs.findall(qn("w:tab"))]
     assert tab_vals == ["center", "right"]
     instrs = _instrs(out)
-    assert r"STYLEREF 1 \s" in instrs
+    assert "(1-1)" in eq_p.text
     assert r"SEQ Equation \* ARABIC \s 1" in instrs
 
 
@@ -609,6 +615,50 @@ def test_numpr_multilevel_list_and_custom_heading_rules(tmp_path: Path):
     assert analysis[2].reason == "自定义正则"
     assert "自定义词" in analysis[3].reason
     assert stats.headings_promoted == 5
+
+
+def test_plain_text_equation_detection_and_image_single_spacing(tmp_path: Path):
+    # Arrange: 复现用户真实截图里的纯文本公式 + 带固定行距正文环境下的图片段落
+    src = tmp_path / "plain_eq.docx"
+    dst = tmp_path / "plain_eq_out.docx"
+    doc = Document()
+    doc.add_paragraph("5. 目标识别模型")
+    doc.add_paragraph("L_total=0.5·L_BCE(s,t_norm)+7.5·L_CIoU(b_pred,b_gt)+1.5·L_DFL(P_dist,y_ltrb)")
+    p_img = doc.add_paragraph()
+    p_img.paragraph_format.line_spacing_rule = 4  # WD_LINE_SPACING.EXACTLY
+    p_img.paragraph_format.line_spacing = Pt(20)
+    p_img.add_run().add_picture(_png_bytes(), width=Cm(5))
+    doc.add_paragraph("图5-1 损失函数结构图")
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        numbering_mode="chapter",
+        convert_to_mathtype=True,
+        convert_plain_text_equations=True,
+        auto_number_equations=True,
+        update_fields_via_word=False,
+    )
+
+    # Act
+    stats = process_docx(src, dst, cfg)
+
+    # Assert
+    assert stats.equations_numbered == 1
+    assert stats.figures_centered == 1
+    out = Document(str(dst))
+    # 纯文本公式被规范为 LaTeX 并带章节右编号 (5-1)
+    eq_text = out.paragraphs[1].text
+    assert r"$L_{total}=0.5\cdot L_{BCE}(s,t_{norm})+7.5\cdot L_{CIoU}(b_{pred},b_{gt})+1.5\cdot L_{DFL}(P_{dist},y_{ltrb})$" in eq_text
+    assert "(5-1)" in eq_text
+    # 图片段落强制切回单倍行距且居中
+    from docx.enum.text import WD_LINE_SPACING
+
+    assert out.paragraphs[2].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert out.paragraphs[2].paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
+    # 图注显示“图 5-1”而非“图-1”，且样式为 Caption
+    assert "图 5-1" in out.paragraphs[3].text
+    assert out.paragraphs[3].style.name.lower() in ("caption", "题注")
+
 
 
 

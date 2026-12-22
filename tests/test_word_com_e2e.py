@@ -97,7 +97,8 @@ def test_word_com_chapter_numbering_and_field_update(tmp_path: Path):
     assert res.com_stats.fields_updated is True
     out = Document(str(res.output_path))
     instrs = [el.text.strip() for el in out.element.body.iter(qn("w:instrText")) if el.text]
-    assert r"STYLEREF 1 \s" in instrs
+    assert "图 1-1" in out.paragraphs[2].text
+    assert "表 2-1" in out.paragraphs[6].text
     assert r"SEQ Figure \* ARABIC \s 1" in instrs
     assert r"SEQ Table \* ARABIC \s 1" in instrs
     assert r"SEQ Equation \* ARABIC \s 1" in instrs
@@ -105,3 +106,31 @@ def test_word_com_chapter_numbering_and_field_update(tmp_path: Path):
     assert r"REF _RefTbl_1 \h" in instrs
     assert r"REF _RefEq_1 \h" in instrs
     assert _count_mathtype_ole(out) == 1
+
+
+def test_word_com_plain_text_equation_to_mathtype(tmp_path: Path):
+    # Arrange: 用真实本机 Word + MathType 实测用户截图里的纯文本公式
+    src = tmp_path / "plain_eq_com.docx"
+    doc = Document()
+    doc.add_paragraph("5. 损失函数")
+    doc.add_paragraph("L_total=0.5·L_BCE(s,t_norm)+7.5·L_CIoU(b_pred,b_gt)+1.5·L_DFL(P_dist,y_ltrb)")
+    doc.save(str(src))
+
+    cfg = FormatConfig(
+        numbering_mode="chapter",
+        convert_to_mathtype=True,
+        convert_plain_text_equations=True,
+        auto_number_equations=True,
+        update_fields_via_word=True,
+    )
+
+    # Act
+    res = format_single_file(src, cfg, output_dir=tmp_path)
+
+    # Assert
+    assert res.success, res.error_message
+    assert res.com_stats.equations_converted == 1
+    out = Document(str(res.output_path))
+    assert _count_mathtype_ole(out) == 1
+    assert "(5-1)" in out.paragraphs[1].text
+

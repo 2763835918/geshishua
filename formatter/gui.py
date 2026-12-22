@@ -82,8 +82,9 @@ QTabWidget::pane {
 QTabBar::tab {
     background: #e5e9f0;
     color: #374151;
-    padding: 7px 14px;
+    padding: 7px 12px;
     margin-right: 3px;
+    min-width: 0px;
     border-top-left-radius: 5px;
     border-top-right-radius: 5px;
 }
@@ -701,7 +702,7 @@ class MainWindow(QMainWindow):
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 0, 0)
 
-        file_grp = QGroupBox("待处理 Word 文件（支持直接拖入 .docx 或文件夹）")
+        file_grp = QGroupBox("待处理 Word 文件（支持拖入 .docx / 文件夹）")
         fg_layout = QVBoxLayout(file_grp)
         self.file_list = DropFileListWidget()
         self.file_list.files_dropped.connect(self._add_file_paths)
@@ -926,10 +927,12 @@ class MainWindow(QMainWindow):
         self.conv_mt_chk = QCheckBox("启用公式批量转为 MathType 对象")
         self.conv_omml_chk = QCheckBox("转换 Word 原生公式（OMML，如通过 Word 插入的公式）")
         self.conv_latex_chk = QCheckBox("转换 LaTeX 文本公式（支持行内 $...$ 与独立 $$...$$ / \\[...\\]）")
+        self.conv_plain_eq_chk = QCheckBox("识别并转换纯文本独立公式（如 L_total=0.5·L_BCE(...)，无须 $ 符号）")
         self.fix_base_chk = QCheckBox("保护公式段落行距（防止固定行距裁切分式/积分公式）")
         mg.addWidget(self.conv_mt_chk)
         mg.addWidget(self.conv_omml_chk)
         mg.addWidget(self.conv_latex_chk)
+        mg.addWidget(self.conv_plain_eq_chk)
         mg.addWidget(self.fix_base_chk)
         lay.addWidget(mt_grp)
 
@@ -1049,6 +1052,7 @@ class MainWindow(QMainWindow):
         self.conv_mt_chk.setChecked(cfg.convert_to_mathtype)
         self.conv_omml_chk.setChecked(cfg.convert_omml_equations)
         self.conv_latex_chk.setChecked(cfg.convert_latex_equations)
+        self.conv_plain_eq_chk.setChecked(cfg.convert_plain_text_equations)
         self.fix_base_chk.setChecked(cfg.fix_equation_baseline)
         self.auto_num_eq_chk.setChecked(cfg.auto_number_equations)
         self.eq_xref_chk.setChecked(cfg.enable_equation_cross_ref)
@@ -1092,6 +1096,7 @@ class MainWindow(QMainWindow):
             convert_to_mathtype=self.conv_mt_chk.isChecked(),
             convert_omml_equations=self.conv_omml_chk.isChecked(),
             convert_latex_equations=self.conv_latex_chk.isChecked(),
+            convert_plain_text_equations=self.conv_plain_eq_chk.isChecked(),
             fix_equation_baseline=self.fix_base_chk.isChecked(),
             auto_number_equations=self.auto_num_eq_chk.isChecked(),
             enable_equation_cross_ref=self.eq_xref_chk.isChecked(),

@@ -186,7 +186,9 @@ def process_word_com(
 
         wdoc = word_app.Documents.Open(str(docx_path.resolve()))
 
-        if config.convert_to_mathtype and (config.convert_omml_equations or config.convert_latex_equations):
+        if config.convert_to_mathtype and (
+            config.convert_omml_equations or config.convert_latex_equations or config.convert_plain_text_equations
+        ):
             stats.mathtype_available = _is_mathtype_loaded(word_app)
             if not stats.mathtype_available:
                 stats.warnings.append(

@@ -18,7 +18,7 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 from .config import FormatConfig, TextStyleConfig
-from .omml_to_latex import omml_to_latex
+from .omml_to_latex import SYMBOL_MAP, omml_to_latex
 
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -97,6 +97,14 @@ RE_DISPLAY_LATEX = re.compile(
     rf"^\s*(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])\s*(?:[（(\[]\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*[）)\]])?\s*$"
 )
 RE_MANUAL_EQ_NUM = re.compile(rf"^\s*[（(\[]\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*[）)\]]\s*$")
+RE_TRAILING_EQ_NUM = re.compile(rf"\s*[（(\[]\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)\s*[）)\]]\s*$")
+
+# 纯文本独立公式特征（含关系符 + 数学运算符/下标/函数，不含长中文句子）
+RE_EQ_RELATION = re.compile(r"[=≤≥≈≠∝≡<>]")
+RE_EQ_MATH_OP = re.compile(r"[+\-−×÷·⋅/^_∑∏∫√±α-ωΑ-Ω]|[A-Za-z_][A-Za-z0-9_]*\([^()]*\)")
+RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+RE_MULTI_SUB = re.compile(r"([A-Za-z0-9\)\]}])_([A-Za-z0-9]{2,})")
+RE_MULTI_SUP = re.compile(r"([A-Za-z0-9\)\]}])\^([A-Za-z0-9]{2,})")
 
 # 正文交叉引用正则
 RE_FIG_TBL_REF = re.compile(rf"(如|见)?(图|表)\s*([0-9]+(?:[{DASH_CHARS}][0-9]+)?)")
@@ -542,6 +550,111 @@ def _detect_heading_level_by_text(text: str) -> Optional[int]:
     return None
 
 
+def _cn_num_to_arabic(cn: str) -> str:
+    """将常见中文章节数字（一~九十九）转为阿拉伯数字字符串。"""
+    if cn.isdigit():
+        return cn
+    digits = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if cn == "十":
+        return "10"
+    if "十" in cn:
+        parts = cn.split("十", 1)
+        tens = digits.get(parts[0], 1) if parts[0] else 1
+        ones = digits.get(parts[1], 0) if parts[1] else 0
+        return str(tens * 10 + ones)
+    if cn in digits:
+        return str(digits[cn])
+    return cn
+
+
+def _extract_chapter_info(para: Paragraph, fallback_idx: int) -> Tuple[str, bool]:
+    """
+    提取一级标题的章节号及是否带有 Word 自动编号（numPr）。
+    返回: (chapter_label, has_word_auto_num)
+    """
+    pPr = para._p.find(qn("w:pPr"))
+    has_numpr = pPr is not None and pPr.find(qn("w:numPr")) is not None
+    if not has_numpr:
+        try:
+            st_pPr = para.style._element.find(qn("w:pPr"))
+            if st_pPr is not None and st_pPr.find(qn("w:numPr")) is not None:
+                has_numpr = True
+        except Exception:
+            pass
+    if has_numpr:
+        return str(max(1, fallback_idx)), True
+
+    t = para.text.strip()
+    m_num = re.match(r"^(\d+)(?:\s|[、.．]|$)", t)
+    if m_num:
+        return m_num.group(1), False
+    m_ch = re.match(r"^第([一二三四五六七八九十百0-9]+)[章部分]", t)
+    if m_ch:
+        return _cn_num_to_arabic(m_ch.group(1)), False
+    m_cn = re.match(r"^([一二三四五六七八九十]+)[、.．]", t)
+    if m_cn:
+        return _cn_num_to_arabic(m_cn.group(1)), False
+    return str(max(1, fallback_idx)), False
+
+
+def _set_caption_style(doc: Document, paragraph: Paragraph) -> None:
+    """为图注/表注套用 Word 原生 Caption / 题注样式，使其不再归属正文样式。"""
+    for name in ("Caption", "题注", "caption"):
+        try:
+            paragraph.style = doc.styles[name]
+            return
+        except KeyError:
+            continue
+
+
+def _is_plain_text_equation(text: str) -> Tuple[bool, str, Optional[str]]:
+    """
+    判断独立段落是否为不带 $ 的纯文本数学公式（如 L_total=0.5·L_BCE(s,t_norm)+...）。
+    返回: (is_plain_eq, expr_without_num, manual_num_or_None)
+    """
+    t = text.strip()
+    if not t or len(t) < 5 or len(t) > 300:
+        return False, "", None
+    if t[-1] in "。！？；":
+        return False, "", None
+    if RE_FIG_CAPTION.match(t) or RE_TBL_CAPTION.match(t) or RE_TOC_TITLE.match(t):
+        return False, "", None
+    if "http://" in t.lower() or "https://" in t.lower() or "www." in t.lower():
+        return False, "", None
+    if re.search(r"[A-Za-z]:\\|\.(?:docx|pdf|png|jpg|py|json|exe)\b", t, re.IGNORECASE):
+        return False, "", None
+
+    manual_num = None
+    expr = t
+    m_tail = RE_TRAILING_EQ_NUM.search(t)
+    if m_tail:
+        candidate_expr = t[: m_tail.start()].strip()
+        if candidate_expr:
+            expr = candidate_expr
+            manual_num = _normalize_num(m_tail.group(1))
+
+    # 中文字符过多（>=3个）视为普通正文句子，不误判为公式
+    if len(RE_CJK_CHAR.findall(expr)) >= 3:
+        return False, "", None
+    if not RE_EQ_RELATION.search(expr):
+        return False, "", None
+    if not RE_EQ_MATH_OP.search(expr):
+        return False, "", None
+    return True, expr, manual_num
+
+
+def _plain_text_to_latex(expr: str) -> str:
+    """将纯文本公式规范化为 MathType 兼容的标准 LaTeX 字符串。"""
+    out_chars = []
+    for ch in expr:
+        out_chars.append(SYMBOL_MAP.get(ch, ch))
+    s = "".join(out_chars)
+    # 规范多字母下标/上标，例如 L_total -> L_{total}, t_norm -> t_{norm}
+    s = RE_MULTI_SUB.sub(r"\1_{\2}", s)
+    s = RE_MULTI_SUP.sub(r"\1^{\2}", s)
+    return " ".join(s.split()).strip()
+
+
 def _set_heading_style(doc: Document, paragraph: Paragraph, level: int) -> None:
     candidates = [f"Heading {level}", f"标题 {level}", f"标题{level}"]
     for name in candidates:
@@ -691,10 +804,12 @@ def _set_equation_tab_stops(paragraph: Paragraph, printable_width_twips: int) ->
     pPr.append(tabs)
 
 
-def _is_display_equation_paragraph(p_el) -> Tuple[bool, str, Optional[str]]:
+def _is_display_equation_paragraph(
+    p_el, allow_plain_text: bool = False
+) -> Tuple[bool, str, Optional[str]]:
     """
     判断段落是否为独立公式段落。
-    返回: (is_display, kind["omml"|"latex"|"mathtype"], manual_eq_num_or_None)
+    返回: (is_display, kind["omml"|"latex"|"mathtype"|"plain_text"], manual_eq_num_or_None)
     """
     has_omath_para = p_el.find(f".//{{{M_NS}}}oMathPara") is not None
     has_omath = p_el.find(f".//{{{M_NS}}}oMath") is not None
@@ -734,6 +849,12 @@ def _is_display_equation_paragraph(p_el) -> Tuple[bool, str, Optional[str]]:
         manual_num = _normalize_num(m_tex.group(2)) if m_tex.group(2) else None
         return True, "latex", manual_num
 
+    # 检查不带 $ 的纯文本独立公式（如 L_total=0.5·L_BCE(s,t_norm)+...）
+    if allow_plain_text and not _has_image(p_el):
+        is_peq, _, p_num = _is_plain_text_equation(full_text)
+        if is_peq:
+            return True, "plain_text", p_num
+
     return False, "", None
 
 
@@ -744,7 +865,8 @@ def _rebuild_caption_paragraph(
     title_text: str,
     bm_id: int,
     bm_name: str,
-    chapter_idx: int,
+    chapter_label: str,
+    chapter_has_auto_num: bool,
     seq_num: int,
     config: FormatConfig,
 ) -> str:
@@ -757,10 +879,14 @@ def _rebuild_caption_paragraph(
     p_el.append(_make_text_run(f"{label}{sep}", config.caption))
 
     if config.numbering_mode == "chapter":
-        ch_str = str(max(1, chapter_idx))
-        for r in _make_field_runs(r"STYLEREF 1 \s", ch_str, config.caption):
-            p_el.append(r)
-        p_el.append(_make_text_run("-", config.caption))
+        ch_str = chapter_label or "1"
+        if chapter_has_auto_num:
+            for r in _make_field_runs(r"STYLEREF 1 \s", ch_str, config.caption):
+                p_el.append(r)
+            p_el.append(_make_text_run("-", config.caption))
+        else:
+            # 一级标题为手打章节号（无 Word numPr）时直接写入章节号，避免 STYLEREF 读空出现“图-1”
+            p_el.append(_make_text_run(f"{ch_str}-", config.caption))
         for r in _make_field_runs(rf"SEQ {seq_name} \* ARABIC \s 1", str(seq_num), config.caption):
             p_el.append(r)
         display_num = f"{label}{sep}{ch_str}-{seq_num}"
@@ -783,7 +909,8 @@ def _rebuild_display_equation_paragraph(
     eq_kind: str,
     bm_id: int,
     bm_name: str,
-    chapter_idx: int,
+    chapter_label: str,
+    chapter_has_auto_num: bool,
     eq_seq: int,
     printable_width_twips: int,
     config: FormatConfig,
@@ -821,10 +948,19 @@ def _rebuild_display_equation_paragraph(
         m_tex = RE_DISPLAY_LATEX.match(full_text)
         tex_str = m_tex.group(1).strip() if m_tex else full_text
         formula_nodes.append(_make_text_run(tex_str, config.body))
+    elif eq_kind == "plain_text":
+        full_text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
+        _, expr, _ = _is_plain_text_equation(full_text)
+        if config.convert_to_mathtype and config.convert_plain_text_equations:
+            tex = _plain_text_to_latex(expr or full_text)
+            formula_nodes.append(_make_text_run(f"${tex}$", config.body))
+        else:
+            formula_nodes.append(_make_text_run(expr or full_text, config.body))
 
     _clear_paragraph_children(p_el)
     _clear_paragraph_indents(paragraph)
     paragraph.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    paragraph.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
     paragraph.paragraph_format.space_before = Pt(4.0)
     paragraph.paragraph_format.space_after = Pt(4.0)
     _set_equation_tab_stops(paragraph, printable_width_twips)
@@ -838,10 +974,13 @@ def _rebuild_display_equation_paragraph(
     p_el.append(bm_start)
     p_el.append(_make_text_run("(", config.body))
     if config.numbering_mode == "chapter":
-        ch_str = str(max(1, chapter_idx))
-        for r in _make_field_runs(r"STYLEREF 1 \s", ch_str, config.body):
-            p_el.append(r)
-        p_el.append(_make_text_run("-", config.body))
+        ch_str = chapter_label or "1"
+        if chapter_has_auto_num:
+            for r in _make_field_runs(r"STYLEREF 1 \s", ch_str, config.body):
+                p_el.append(r)
+            p_el.append(_make_text_run("-", config.body))
+        else:
+            p_el.append(_make_text_run(f"{ch_str}-", config.body))
         for r in _make_field_runs(r"SEQ Equation \* ARABIC \s 1", str(eq_seq), config.body):
             p_el.append(r)
         display_num = f"({ch_str}-{eq_seq})"
@@ -1062,12 +1201,12 @@ def analyze_docx_structure(
             para_idx += 1
             continue
 
-        if _has_image(el) and not text:
+        if _has_image(el) and not text.strip("\u200b\ufeff\xa0 "):
             items.append(ParagraphAnalysisItem(para_idx, "figure", "图片段落", "[图片]", editable=False))
             para_idx += 1
             continue
 
-        is_disp_eq, _, _ = _is_display_equation_paragraph(el)
+        is_disp_eq, _, _ = _is_display_equation_paragraph(el, allow_plain_text=config.convert_plain_text_equations)
         if is_disp_eq:
             items.append(ParagraphAnalysisItem(para_idx, "equation", "独立公式", preview or "[公式]", editable=False))
             para_idx += 1
@@ -1177,6 +1316,8 @@ def process_docx(
     # 重新遍历块级元素执行排版与自动编号
     blocks = [el for el in body_el if el.tag in (qn("w:p"), qn("w:tbl"))]
     chapter_idx = 0
+    chapter_label = "1"
+    chapter_has_auto_num = False
     fig_seq = 0
     tbl_seq = 0
     eq_seq = 0
@@ -1229,17 +1370,20 @@ def process_docx(
         para = Paragraph(el, doc._body)
         text = para.text.strip()
 
-        # 1) 图片段落
-        if _has_image(el) and not text:
+        # 1) 图片段落（兼容图片旁有零宽空格/不间断空格；强制单倍行距防固定行距压扁图片）
+        if _has_image(el) and not text.strip("\u200b\ufeff\xa0 "):
             image_p_els.add(el)
             if config.center_figures:
                 _clear_paragraph_indents(para)
                 para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
                 stats.figures_centered += 1
             continue
 
-        # 2) 独立公式段落
-        is_disp_eq, eq_kind, manual_eq_num = _is_display_equation_paragraph(el)
+        # 2) 独立公式段落（支持 Word OMML、LaTeX、已有 MathType 及纯文本独立公式）
+        is_disp_eq, eq_kind, manual_eq_num = _is_display_equation_paragraph(
+            el, allow_plain_text=config.convert_plain_text_equations
+        )
         if is_disp_eq:
             equation_p_els.add(el)
             if config.auto_number_equations:
@@ -1250,7 +1394,8 @@ def process_docx(
                     eq_kind,
                     bm_id_counter,
                     bm_name,
-                    chapter_idx,
+                    chapter_label,
+                    chapter_has_auto_num,
                     eq_seq,
                     printable_width_twips,
                     config,
@@ -1259,21 +1404,39 @@ def process_docx(
                 key = manual_eq_num or str(eq_seq)
                 eq_map[key] = AnchorItem("eq", key, bm_name, block_idx, display_num)
                 stats.equations_numbered += 1
+            elif eq_kind == "plain_text" and config.convert_to_mathtype and config.convert_plain_text_equations:
+                _, expr, _ = _is_plain_text_equation(text)
+                tex = _plain_text_to_latex(expr or text)
+                _clear_paragraph_children(el)
+                _clear_paragraph_indents(para)
+                para.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+                el.append(_make_text_run(f"${tex}$", config.body))
             continue
 
-        # 3) 图表题注段落
+        # 3) 图表题注段落（统一套用 Word 原生 Caption/题注样式，不再挂在正文样式下）
         m_fig = RE_FIG_CAPTION.match(text) if text and len(text) <= 120 else None
         m_tbl = RE_TBL_CAPTION.match(text) if text and len(text) <= 120 else None
 
         if m_fig:
             caption_p_els.add(el)
+            _set_caption_style(doc, para)
             if config.auto_number_captions:
                 fig_seq += 1
                 old_num = _normalize_num(m_fig.group(1))
                 title_text = m_fig.group(2)
                 bm_name = f"_RefFig_{len(fig_list) + 1}"
                 display_num = _rebuild_caption_paragraph(
-                    el, "图", "Figure", title_text, bm_id_counter, bm_name, chapter_idx, fig_seq, config
+                    el,
+                    "图",
+                    "Figure",
+                    title_text,
+                    bm_id_counter,
+                    bm_name,
+                    chapter_label,
+                    chapter_has_auto_num,
+                    fig_seq,
+                    config,
                 )
                 bm_id_counter += 1
                 item = AnchorItem("fig", old_num, bm_name, block_idx, display_num)
@@ -1287,13 +1450,23 @@ def process_docx(
 
         if m_tbl:
             caption_p_els.add(el)
+            _set_caption_style(doc, para)
             if config.auto_number_captions:
                 tbl_seq += 1
                 old_num = _normalize_num(m_tbl.group(1))
                 title_text = m_tbl.group(2)
                 bm_name = f"_RefTbl_{len(tbl_list) + 1}"
                 display_num = _rebuild_caption_paragraph(
-                    el, "表", "Table", title_text, bm_id_counter, bm_name, chapter_idx, tbl_seq, config
+                    el,
+                    "表",
+                    "Table",
+                    title_text,
+                    bm_id_counter,
+                    bm_name,
+                    chapter_label,
+                    chapter_has_auto_num,
+                    tbl_seq,
+                    config,
                 )
                 bm_id_counter += 1
                 item = AnchorItem("tbl", old_num, bm_name, block_idx, display_num)
@@ -1344,6 +1517,7 @@ def process_docx(
             heading_p_els.add(el)
             if h_level == 1:
                 chapter_idx += 1
+                chapter_label, chapter_has_auto_num = _extract_chapter_info(para, chapter_idx)
                 if config.numbering_mode == "chapter":
                     fig_seq = 0
                     tbl_seq = 0
