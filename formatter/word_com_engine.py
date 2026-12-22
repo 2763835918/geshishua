@@ -140,7 +140,12 @@ def _convert_via_scratch_paragraph(word_app, wdoc, target_rng, normalized: str) 
 
 
 def _convert_tex_in_paragraph(
-    word_app, wdoc, para, stats: WordComStats, include_raw_latex: bool = True
+    word_app,
+    wdoc,
+    para,
+    stats: WordComStats,
+    include_raw_latex: bool = True,
+    on_progress: Optional[Callable[[], None]] = None,
 ) -> None:
     r"""
     在单个 Word 段落内将待转换的公式（Phase 1 标记的 ⟦MT⟧$...$⟦/MT⟧，以及当 include_raw_latex=True 时的
@@ -213,6 +218,9 @@ def _convert_tex_in_paragraph(
         except Exception as exc:
             stats.equations_failed += 1
             stats.warnings.append(f"公式转 MathType 失败（{token[:30]}）：{exc}")
+        finally:
+            if on_progress is not None:
+                on_progress()
 
 
 def process_word_com(
@@ -254,18 +262,50 @@ def process_word_com(
                     "未检测到已加载的 MathType Word 插件（MathType Commands），已跳过公式转换。"
                 )
             else:
-                _emit("info", "      已检测到 MathType 插件，正在静默转换公式…")
-                # Word COM 的 wdoc.Paragraphs 已包含正文段落与表格单元格内的全部段落；跳过受保护的封面/目录/手动skip段落
-                para_count = wdoc.Paragraphs.Count
-                for idx in range(1, para_count + 1):
+                # 线性枚举 wdoc.Paragraphs（避免 wdoc.Paragraphs(idx) 的 O(N^2) COM 随机索引开销），
+                # 先筛选出真正包含待转公式的段落并统计总数，便于实时输出进度
+                scan_pattern = RE_ALL_TEX_SPAN if config.convert_latex_equations else RE_MARKED_TEX
+                target_paras = []
+                total_candidates = 0
+                for idx, para in enumerate(wdoc.Paragraphs, start=1):
                     if idx in protected:
                         continue
+                    try:
+                        p_txt = para.Range.Text
+                    except Exception:
+                        continue
+                    if config.convert_latex_equations:
+                        if "$" not in p_txt and r"\[" not in p_txt and MT_MARK_START not in p_txt:
+                            continue
+                    else:
+                        if MT_MARK_START not in p_txt:
+                            continue
+                    m_cnt = len(scan_pattern.findall(p_txt))
+                    if m_cnt > 0:
+                        target_paras.append(para)
+                        total_candidates += m_cnt
+
+                _emit(
+                    "info",
+                    f"      已检测到 MathType 插件，共 {total_candidates} 处待转换公式，正在静默转换…",
+                )
+                processed_eq = [0]
+
+                def _on_eq_step() -> None:
+                    processed_eq[0] += 1
+                    if total_candidates >= 20 and (
+                        processed_eq[0] % 10 == 0 or processed_eq[0] == total_candidates
+                    ):
+                        _emit("info", f"      MathType 转换进度：{processed_eq[0]} / {total_candidates}…")
+
+                for para in target_paras:
                     _convert_tex_in_paragraph(
                         word_app,
                         wdoc,
-                        wdoc.Paragraphs(idx),
+                        para,
                         stats,
                         include_raw_latex=config.convert_latex_equations,
+                        on_progress=_on_eq_step,
                     )
 
                 # 若开启基线/行距保护：
@@ -280,8 +320,7 @@ def process_word_com(
 
                     max_eq_width_pt = max(200.0, printable_pt - 54.0)
 
-                    for idx in range(1, wdoc.Paragraphs.Count + 1):
-                        p = wdoc.Paragraphs(idx)
+                    for p in wdoc.Paragraphs:
                         if p.Range.InlineShapes.Count > 0:
                             try:
                                 if "\t" in p.Range.Text:

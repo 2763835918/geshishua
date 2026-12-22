@@ -933,8 +933,17 @@ def _is_inline_plain_equation_token(token: str) -> bool:
     # 排除纯数字/纯尺寸/纯百分比/纯角度如 12.0m、81×81、90°、20m×20m
     if re.fullmatch(r"[0-9.,]+(?:[a-zA-Z%°]+)?(?:[×x][0-9.,]+(?:[a-zA-Z%°]+)?)?", t):
         return False
+    # 排除纯数值区间如 1.0~1.41m、0.08~0.12s、86~152m（~ 仅用于数值范围，并非统计分布）
+    if re.fullmatch(
+        r"[+-]?\d+(?:\.\d+)?(?:\s*[a-zA-Z%°]+)?\s*[~～]\s*[+-]?\d+(?:\.\d+)?(?:\s*[a-zA-Z%°]+)?",
+        t,
+    ):
+        return False
     # 排除纯日期/编号如 2026-12-22、7-2
     if re.fullmatch(r"\d+(?:[-.:]\d+)+", t):
+        return False
+    # 排除首字母大写的普通英文/模型标识符如 Yak_point、Data_4g1s（无数学运算符）
+    if re.fullmatch(r"[A-Z][a-z]{2,}_[A-Za-z0-9_]+", t):
         return False
     # 排除无数学含义的普通括号说明如 (F35_centered) / (images,labels)
     if "_" in t and not RE_INLINE_STRONG_MATH.search(t) and not RE_INLINE_SUB_VAR.search(t):
