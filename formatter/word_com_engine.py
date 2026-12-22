@@ -12,9 +12,9 @@ from .config import FormatConfig
 
 LogCallback = Callable[[str, str], None]
 
-# 匹配 $$...$$、\[...\]、$...$（忽略空美元或纯数字价格如 $100）
+# 匹配 $$...$$、\[...\]、$...$（行内 $...$ 不跨越中文句读标点与换行，防止单美元货币与后续公式误配对）
 RE_TEX_SPAN = re.compile(
-    r"(\$\$[^$]+?\$\$|\\\[[\s\S]+?\\\]|\$(?!\s)(?:[^$\\]|\\.)+?(?<!\s)\$)"
+    r"(\$\$[^$]+?\$\$|\\\[[\s\S]+?\\\]|\$(?!\s)(?:[^$\\\r\n，。；！？]|\\.)+?(?<!\s)\$)"
 )
 
 
@@ -66,8 +66,34 @@ def _update_all_fields(wdoc) -> None:
         pass
 
 
+def _convert_via_scratch_paragraph(word_app, wdoc, target_rng, normalized: str) -> bool:
+    """当表格单元格内原地 TeXToggle 失败时，借用文档末尾临时段落转换后无缝剪贴回原位。"""
+    before_shapes = wdoc.InlineShapes.Count
+    end_rng = wdoc.Range(wdoc.Content.End - 1, wdoc.Content.End - 1)
+    end_rng.InsertParagraphAfter()
+    scratch_p = wdoc.Paragraphs(wdoc.Paragraphs.Count)
+    scratch_p.Range.Text = normalized
+    sr = scratch_p.Range
+    wdoc.Range(sr.Start + 1, sr.Start + 1).Select()
+    word_app.Run("MTCommand_TeXToggle")
+
+    converted = wdoc.InlineShapes.Count > before_shapes
+    if converted:
+        # 将临时段落中生成的 MathType 对象复制到目标位置
+        shape_rng = wdoc.Paragraphs(wdoc.Paragraphs.Count).Range
+        shape_rng.End = shape_rng.End - 1  # 排除段落标记 \r
+        shape_rng.Copy()
+        target_rng.Paste()
+    # 清理临时段落
+    try:
+        wdoc.Paragraphs(wdoc.Paragraphs.Count).Range.Delete()
+    except Exception:
+        pass
+    return converted
+
+
 def _convert_tex_in_paragraph(word_app, wdoc, para, stats: WordComStats) -> None:
-    """
+    r"""
     在单个 Word 段落内将所有 LaTeX 公式（$$...$$ / \[...\] / $...$）
     静默替换为真正的 MathType OLE 公式对象，同时保留段落其余文字与制表位编号。
     """
@@ -105,9 +131,28 @@ def _convert_tex_in_paragraph(word_app, wdoc, para, stats: WordComStats) -> None
                 target_rng.Text = normalized
                 target_rng = wdoc.Range(start_pos, start_pos + len(normalized))
 
-            target_rng.Select()
+            before_shapes = wdoc.InlineShapes.Count
+            # 将光标置于 $ 内部再调用 MTCommand_TeXToggle
+            wdoc.Range(start_pos + 1, start_pos + 1).Select()
             word_app.Run("MTCommand_TeXToggle")
-            stats.equations_converted += 1
+
+            if wdoc.InlineShapes.Count > before_shapes:
+                stats.equations_converted += 1
+            else:
+                # 若原地转换未生效（如表格特殊单元格），先恢复干净文本再走临时段落无缝回退
+                # MathType 失败时偶尔会在末尾多出一个 '.'，同步清理
+                cur_end = min(wdoc.Content.End - 1, start_pos + len(normalized) + 2)
+                probe_rng = wdoc.Range(start_pos, cur_end)
+                if probe_rng.Text.startswith(f"{normalized}."):
+                    replace_rng = wdoc.Range(start_pos, start_pos + len(normalized) + 1)
+                else:
+                    replace_rng = wdoc.Range(start_pos, start_pos + len(normalized))
+
+                if _convert_via_scratch_paragraph(word_app, wdoc, replace_rng, normalized):
+                    stats.equations_converted += 1
+                else:
+                    stats.equations_failed += 1
+                    stats.warnings.append(f"公式未能转为 MathType 对象（{token[:30]}）")
         except Exception as exc:
             stats.equations_failed += 1
             stats.warnings.append(f"公式转 MathType 失败（{token[:30]}）：{exc}")
@@ -149,17 +194,10 @@ def process_word_com(
                 )
             else:
                 _emit("info", "      已检测到 MathType 插件，正在静默转换公式…")
-                # 遍历正文段落
+                # Word COM 的 wdoc.Paragraphs 已包含正文段落与表格单元格内的全部段落
                 para_count = wdoc.Paragraphs.Count
                 for idx in range(1, para_count + 1):
                     _convert_tex_in_paragraph(word_app, wdoc, wdoc.Paragraphs(idx), stats)
-
-                # 遍历表格单元格中的段落
-                for t_idx in range(1, wdoc.Tables.Count + 1):
-                    tbl = wdoc.Tables(t_idx)
-                    for cell in tbl.Range.Cells:
-                        for p_idx in range(1, cell.Range.Paragraphs.Count + 1):
-                            _convert_tex_in_paragraph(word_app, wdoc, cell.Range.Paragraphs(p_idx), stats)
 
                 # 若开启基线/行距保护，确保含公式的独立公式段落不被固定行距截断
                 if config.fix_equation_baseline:

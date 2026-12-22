@@ -50,3 +50,15 @@ def test_multiple_inline_equations_in_same_paragraph():
     assert matches[0] == r"$\alpha > 0$"
     assert matches[1] == r"$\beta = \frac{1}{2}$"
     assert matches[2] == r"$\alpha + \beta > 0$"
+
+
+def test_single_dollar_currency_does_not_pair_with_later_formula():
+    # Arrange
+    text = "成本为 $100，能量公式为$E=mc^2$。"
+
+    # Act
+    matches = [m.group(0) for m in RE_TEX_SPAN.finditer(text)]
+
+    # Assert
+    assert matches == ["$E=mc^2$"]
+
